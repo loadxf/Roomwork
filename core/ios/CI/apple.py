@@ -1,10 +1,11 @@
-"""Unsigned Apple checks and offline XCTest. Only summarized evidence leaves runner temp."""
+"""Unsigned device build and locally signed Simulator XCTest. Only summarized evidence leaves runner temp."""
 
 import json
 import os
 import platform
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -12,39 +13,40 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+from xml.parsers.expat import ExpatError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEME = ["-project", "Roomwork.xcodeproj", "-scheme", "Roomwork"]
 UNSIGNED = ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY="]
+SIMULATOR = [
+    "-sdk",
+    "iphonesimulator",
+    "ARCHS=arm64",
+    "CODE_SIGNING_ALLOWED=YES",
+    "CODE_SIGN_IDENTITY=-",
+    "CODE_SIGN_STYLE=Manual",
+    "DEVELOPMENT_TEAM=",
+    "PROVISIONING_PROFILE=",
+    "PROVISIONING_PROFILE_SPECIFIER=",
+]
 LIMIT = 12 * 1024 * 1024
-BUILD_SECONDS = 930
+BUILD_SECONDS = 885
 DIAGNOSTIC_SECONDS = 45
 INVENTORY_SECONDS = 120
 # Preserve the swiftc probe, boot, bootstatus and the existing minimum launch window.
 POST_INVENTORY_SECONDS = 30 + 30 + 270 + 150
 capture_end = None
 
-# One continuation of job 4. The device step passed before the simulator build timed out.
-JOB4 = {
-    "builtInThisJob": False,
-    "run": 52550189863,
-    "job": 162590200305,
-    "attempt": 1,
-    "jobConclusion": "failure",
-    "deviceStep": "success",
-    "commit": "a4b345d183a0188e548838118607998fea0459ae",
-    "tree": "febd13df53af5f56cff5418519a39ad48b148aef",
-    "ciManifestSHA256": "a3f98f52b6dbf58fe6e9b7cb67301d4d3f380172508e3c2b5bc078ac8097e1dc",
-    "diagnosticsSHA256": "fa44202fc5b0f387a6ded36b78ef1e92c48b424c82d4bcdd746eaab50353430d",
-    "unsignedReleaseArm64SHA256": "5ba8ce74c8368b00315fc422604aa95e844ada06ec651d2a634fe200b7e31cfc",
-}
+# Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
+PARENT = "4bfc5d26bfe551c152b933b222b78ae698df9401"
+PARENT_MANIFEST = "85656b4581ee66a8ad6379371340be977eb7b6e81570c63bee0fe425f4efa2a5"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "114f61a75df45f740b0c7d6eb5cf6473bdf4da1f7e67c662d872bdeb01cb613f",
-    "core/ios/CI/apple.py": "6ef340d4a10e0d94c9704feb13fa182639521885ea19d474b0fc23eb11b6d9d4",
+    ".github/workflows/roomwork-ios.yml": "53f6dd44241028bd7f88d8743c94b6594f6df59302116c7606178bc1e2cc07ad",
+    "core/ios/CI/apple.py": "0d2af0faedebbfa35745a07027fb2df6a6d76a64267dfcbc9ab3f5d7ca6f3e34",
 }
-CONTINUATION_SHA256 = "44d2a96486d5e410e72184eaa79f096eae161e01090692e5243b62ed42d6c328"
+SLOT_SHA256 = "413bbae9c042b88bfbf4dfd5cabf630f1a952b338f37e4716141fa93c6fac251"
 
 
 def require(test, message):
@@ -52,8 +54,58 @@ def require(test, message):
         raise SystemExit(message)
 
 
+class CommandTimeout(SystemExit):
+    """Keep the timeout distinct from a nonzero command exit without parsing stderr."""
+
+
+class HostedAddition(SystemExit):
+    """Only an exact, complete added-unit diagnostic can request a separate sealed-host check."""
+
+    def __init__(self, message, entries):
+        super().__init__(message)
+        self.entries = entries
+
+
+def hosted_additions(args, result):
+    if (
+        args[:3] != ("codesign", "--verify", "--strict")
+        or result.returncode != 1
+        or result.stdout
+        or not result.stderr
+        or len(result.stderr) > 65536
+    ):
+        return False
+    host = Path(args[-1])
+    if host.parts[-2:] != ("Debug-iphonesimulator", "Roomwork.app"):
+        return False
+    header, *entries = result.stderr.splitlines()
+    prefix = f"file added: {host / 'PlugIns' / 'RoomworkTests.xctest'}"
+    if (
+        header == f"{host}: a sealed resource is missing or invalid"
+        and bool(entries)
+        and all(
+            row.startswith(prefix)
+            and re.fullmatch(
+                r"(/(Info\.plist|RoomworkTests|_CodeSignature(/CodeResources)?|Fixtures(/[a-z]+\.json)?))?",
+                row[len(prefix) :],
+            )
+            for row in entries
+        )
+    ):
+        return {"PlugIns/RoomworkTests.xctest" + row[len(prefix) :] for row in entries}
+    return False
+
+
 def capture(*args, timeout=30):
-    require(args[0] in {"xcodebuild", "git", "xcrun"}, "Unexpected Apple build command")
+    if args[0] == "codesign":
+        require(
+            len(args) == 4
+            and args[1:3] in {("--verify", "--strict"), ("--display", "--verbose=4")}
+            and not args[-1].startswith("-"),
+            "Only read-only signature inspection is allowed",
+        )
+    else:
+        require(args[0] in {"xcodebuild", "git", "xcrun"}, "Unexpected Apple build command")
     if capture_end is not None:
         timeout = min(timeout, int(capture_end - time.time()))
         require(timeout > 0, "Diagnostic deadline reached. Teardown time reserved.")
@@ -68,10 +120,15 @@ def capture(*args, timeout=30):
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        raise SystemExit(f"{label} timed out after {timeout}s") from None
+        raise CommandTimeout(f"{label} timed out after {timeout}s") from None
     if result.returncode:
         kinds = classify((result.stderr or "")[-65536:] + (result.stdout or "")[-65536:])
-        raise SystemExit(f"{label} exited {result.returncode}, categories {kinds}")
+        message = f"{label} exited {result.returncode}, categories {kinds}"
+        if entries := hosted_additions(args, result):
+            raise HostedAddition(message, entries)
+        raise SystemExit(message)
+    if args[:2] == ("codesign", "--display"):
+        return result.stderr.strip()
     return result.stdout.strip()
 
 
@@ -136,7 +193,14 @@ def prepare(work):
     (work / "deadline").write_text(str(deadline))
     sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch("[a-f0-9]{40}", sha) and capture("git", "rev-parse", "HEAD") == sha, "Wrong revision")
-    require(platform.machine() == "x86_64", "Unsigned simulator testing requires the standard Intel image")
+    require(
+        capture("git", "rev-parse", "HEAD:README.md") == "74d0cc82a135f25e90ab20dbf8ff3dd7b4b0f480",
+        "Unexpected inherited README",
+    )
+    names = checkout_names()
+    require(bound_inputs(names), "Unreviewed build inputs")
+    (work / "bound-inputs").write_text(json.dumps(names))
+    require(platform.machine() == "arm64", "Expected native Apple silicon")
     xcode = capture("xcodebuild", "-version")
     require(xcode == "Xcode 26.6\nBuild version 17F113", "Expected Xcode 26.6 build 17F113")
     ios = capture("xcrun", "--sdk", "iphoneos", "--show-sdk-version")
@@ -155,24 +219,26 @@ def prepare(work):
         "swift": capture("xcrun", "swiftc", "--version").splitlines()[0],
     }
     print(json.dumps(info), flush=True)
+    print("Reviewed input digest verified before build", SLOT_SHA256, flush=True)
     (work / "build.json").write_text(json.dumps(info))
     (work / "destination").write_text(phone["udid"])
     if phone["state"] != "Booted":
         capture("xcrun", "simctl", "boot", phone["udid"])
-    if continuation_slot():
-        (work / "boot-pending").write_text(phone["udid"])
-        print("Boot requested. Readiness required after Debug compilation.", flush=True)
-        return
-    capture("xcrun", "simctl", "bootstatus", phone["udid"], "-b", timeout=270)
-    print("iPhone boot confirmed")
-    print(f"Build time remaining after boot={max(0, int(deadline - time.time()))}s", flush=True)
+        print("Simulator boot request succeeded. Readiness unconfirmed.", flush=True)
+    (work / "boot-pending").write_text(phone["udid"])
+    print("Boot requested. Readiness required after Debug compilation.", flush=True)
 
 
 def classify(raw):
     signals = {
         "debug dylib": r"Roomwork\.debug\.dylib",
         "loader": r"dyld|library not loaded|symbol not found|no LC_RPATH|missing framework",
-        "signature": r"code sign|codesign|signature invalid",
+        "signature": r"code sign|codesign|signature invalid|invalid signature",
+        "unsigned": r"code object is not signed at all",
+        "sealed-resource": r"a sealed resource is missing or invalid",
+        "file-added": r"file added:",
+        "file-modified": r"file modified:",
+        "file-missing": r"file missing:",
         "abort": r"SIGABRT|signal abrt|abort trap|signal 6\b",
         "bootstrap": r"bootstrapping|early unexpected exit|failed to launch|not running",
         "environment": r"No Observable object|environment object",
@@ -188,9 +254,15 @@ def classify(raw):
     return [tag for tag, pattern in signals.items() if re.search(pattern, raw, re.IGNORECASE)]
 
 
-def inspect_binary(binary):
-    loads = capture("xcrun", "otool", "-l", str(binary))
-    links = capture("xcrun", "otool", "-L", str(binary))
+def inspect_binary(binary, *, simulator=False, harness=False):
+    require(binary.is_file() and binary.resolve() == binary, "Missing or linked product executable")
+    archs = capture("xcrun", "lipo", "-archs", str(binary)).split()
+    # Xcode supplies the UI harness executable, which can include an Intel simulator slice.
+    require(
+        archs == ["arm64"] or (harness and sorted(archs) == ["arm64", "x86_64"]), "Unexpected executable architecture"
+    )
+    loads = capture("xcrun", "otool", "-arch", "arm64", "-l", str(binary))
+    links = capture("xcrun", "otool", "-arch", "arm64", "-L", str(binary))
     known = ("SwiftUI", "Foundation", "UIKit", "Security", "CryptoKit", "XCTest")
     libraries = [lib for lib in known if f"/{lib}.framework/" in links]
     runpaths = [path for path in ("@executable_path/Frameworks", "@loader_path/Frameworks") if f"path {path} " in loads]
@@ -205,8 +277,47 @@ def inspect_binary(binary):
         },
         flush=True,
     )
-    require(not signed, "Unexpected signature load command. Stop before launch or packaging.")
+    platforms = re.findall(r"^[ \t]*PLATFORM[ \t]+(\S+)[ \t]*$", loads.upper(), re.MULTILINE)
+    allowed = {"IOSSIMULATOR", "7"} if simulator else {"IOS", "2"}
+    require(
+        "cmd LC_BUILD_VERSION" in loads and len(platforms) == 1 and platforms[0] in allowed,
+        "Unexpected Mach-O platform",
+    )
+    require(signed == simulator, "Unexpected signature load command state")
     require("Roomwork.debug.dylib" not in links, "Unexpected Debug image")
+
+
+def verify_product(bundle, executable, *, simulator=True, harness=False, host_work=None):
+    require(
+        bundle.resolve() == bundle
+        and not any(bundle.rglob("*.mobileprovision"))
+        and not any(bundle.rglob("*.provisionprofile")),
+        "Linked product or unexpected provisioning material",
+    )
+    inspect_binary(bundle / executable, simulator=simulator, harness=harness)
+    seal = bundle / "_CodeSignature"
+    if not simulator:
+        require(not seal.exists() and not seal.is_symlink(), "Device product must be unsigned")
+        return
+    require(
+        seal.resolve() == seal and (seal / "CodeResources").is_file() and not (seal / "CodeResources").is_symlink(),
+        "Missing Simulator resource seal",
+    )
+    try:
+        capture("codesign", "--verify", "--strict", str(bundle))
+    except HostedAddition as issue:
+        if host_work is None or not simulator or harness or executable != "Roomwork":
+            raise
+        print("Direct Debug host verification failed:", str(issue), flush=True)
+        verify_host_view(host_work, bundle, issue.entries)
+
+    lines = capture("codesign", "--display", "--verbose=4", str(bundle)).splitlines()
+    identity = [row for row in lines if row.startswith(("Signature", "Authority=", "TeamIdentifier="))]
+    require(
+        sorted(identity) == ["Signature=adhoc", "TeamIdentifier=not set"],
+        "Simulator signature is not identity-free ad hoc",
+    )
+    print("Verified ad hoc ARM64 Simulator product", "Xcode UI harness" if harness else executable, flush=True)
 
 
 def crash_summary(raw, start, end):
@@ -379,11 +490,98 @@ def failed_result(work):
     print("XCTest failure summary", json.dumps(counts), classify(raw))
 
 
+XCODE_TAIL_BYTES = 64 * 1024
+PLANNING_HEADERS = {
+    b"ComputeTargetDependencyGraph": "dependencies",
+    b"Prepare packages": "packages",
+    b"GatherProvisioningInputs": "build-inputs",
+    b"CreateBuildDescription": "build-description",
+}
+WORK_LABELS = {
+    b"PreparePackages": "packages",
+    b"WriteAuxiliaryFile": "auxiliary-files",
+    b"CompileAssetCatalog": "assets",
+    b"CompileAssetCatalogVariant": "assets",
+    b"SwiftDriver": "swift-driver",
+    b"SwiftEmitModule": "swift-module",
+    b"SwiftCompile": "swift-compile",
+    b"CompileC": "native-compile",
+    b"Ld": "link",
+    b"ProcessInfoPlistFile": "plist",
+    b"CopySwiftLibs": "swift-libraries",
+    b"Touch": "touch",
+}
+
+
+def log_tail(log):
+    # A writer may still own the file. Never follow its growth or interpret a cut first line.
+    with log.open("rb", buffering=0) as src:
+        size = src.seek(0, os.SEEK_END)
+        offset = src.seek(max(0, size - XCODE_TAIL_BYTES - 1))
+        data = src.read(min(size, XCODE_TAIL_BYTES + 1))
+    partial = "yes" if data and not data.endswith(b"\n") else "no"
+    if offset > 0:
+        return data.partition(b"\n")[2], "tail", partial
+    return data, "full" if data else "empty", partial
+
+
+def last_work(log):
+    try:
+        data, sample, partial = log_tail(log)
+    except OSError:
+        return "sample=unavailable last_observed=none"
+    # Task headers indicate observed work, never completion or the reason for a stall.
+    for line in reversed(data.split(b"\n")[:-1]):
+        if label := PLANNING_HEADERS.get(line.removesuffix(b"\r")):
+            break
+        token, separator, _ = line.partition(b" ")
+        if separator and token in WORK_LABELS:
+            label = WORK_LABELS[token]
+            break
+    else:
+        label = "none"
+    signals = ",".join(classify(data.decode(errors="replace"))) or "none"
+    return f"sample={sample} partial={partial} last_observed={label} signals={signals}"
+
+
 def xcode(work, name, destination, *args):
+    require(name in {"device", "simulator-build", "simulator-tests", "simulator-release"}, "Unknown build phase")
+    # Phase-specific options must never select a different SDK, signer or device.
+    require(
+        not any(
+            option.startswith(
+                (
+                    "CODE_SIGN",
+                    "DEVELOPMENT_TEAM",
+                    "PROVISIONING_",
+                    "OTHER_CODE_SIGN_FLAGS",
+                    "SDKROOT",
+                    "ARCHS",
+                    "-allowProvisioning",
+                    "-sdk",
+                    "-destination",
+                    "-xcconfig",
+                )
+            )
+            for option in args
+        ),
+        "Unexpected signing or destination override",
+    )
+    if name == "device":
+        require(destination == "generic/platform=iOS", "Unexpected device destination")
+    elif name == "simulator-release":
+        require(destination == "generic/platform=iOS Simulator", "Unexpected Simulator Release destination")
+    else:
+        require(
+            re.fullmatch(r"platform=iOS Simulator,id=[A-Fa-f0-9-]{36}", destination), "Unexpected Simulator destination"
+        )
     log = work / (name + ".log")
-    remaining = int(float((work / "deadline").read_text()) - time.time())
-    require(remaining > 0, "No build budget left before diagnostics")
+    deadline = float((work / "deadline").read_text())
     started = time.time()
+    tick = time.monotonic()
+    remaining = int(deadline - started)
+    require(remaining > 0, "No build budget left before diagnostics")
+    print(f"Xcode phase={name} build_remaining={remaining}s", flush=True)
     with log.open("wb") as output:
         command = [
             "/usr/bin/xcodebuild",
@@ -392,20 +590,37 @@ def xcode(work, name, destination, *args):
             destination,
             "-derivedDataPath",
             str(work / "DerivedData"),
-            *UNSIGNED,
+            *(UNSIGNED if name == "device" else SIMULATOR),
             *args,
         ]
         run = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+
+        # Process creation consumes the same budget. A clock rollback cannot extend this wait.
+        def budget(now):
+            return max(0, min(int(deadline - time.time()), remaining - int(now - tick)))
+
+        limit = budget(time.monotonic())
         try:
-            run.wait(timeout=remaining)
+            run.wait(timeout=limit)
         except subprocess.TimeoutExpired:
-            secondary("Timed out build teardown", lambda: end_process(run))
-            print(f"{name} timed out. Diagnostic reserve retained.")
+            stopped = time.monotonic()
+            left = budget(stopped)
+            print(f"{name} timed out. Diagnostic reserve retained.", flush=True)
+            reaped = secondary("Timed out build teardown", lambda: end_process(run))
+            teardown = time.monotonic() - stopped
+            print(
+                f"elapsed={stopped - tick:.1f}s build_remaining={left}s wait_limit={limit}s "
+                f"child={'reaped' if reaped else 'unconfirmed'} teardown={teardown:.1f}s",
+                flush=True,
+            )
+            if name == "simulator-build" and (work / "boot-pending").is_file():
+                print("boot=pending", flush=True)
+            print(last_work(log), flush=True)
             if name == "simulator-tests":
                 secondary("XCTest diagnosis", lambda: failed_result(work))
                 secondary("Crash diagnosis", lambda: report_crash(work, started))
             raise SystemExit("Build deadline exceeded") from None
-    raw = log.read_text(errors="replace")
+    raw = log_tail(log)[0].decode(errors="replace")
     counts = re.findall(r"Executed \d+ tests?, with \d+ failures?", raw)
     print("\n".join(dict.fromkeys(counts)))
     if run.returncode:
@@ -429,54 +644,61 @@ def xcode(work, name, destination, *args):
     print(f"{name} xcodebuild succeeded")
 
 
+def bundle_info(bundle):
+    path = bundle / "Info.plist"
+    require(
+        path.resolve() == path and path.is_file() and path.stat().st_nlink == 1, "Missing or redirected bundle metadata"
+    )
+    return plistlib.loads(path.read_bytes())
+
+
 def app(work, sdk, configuration="Release"):
     bundle = work / "DerivedData/Build/Products" / (configuration + "-" + sdk) / "Roomwork.app"
-    metadata = plistlib.loads((bundle / "Info.plist").read_bytes())
+    metadata = bundle_info(bundle)
     require(
         metadata["CFBundleIdentifier"] == "local.roomwork.Roomwork"
         and metadata["DTPlatformName"] == sdk
         and metadata["CFBundleExecutable"] == "Roomwork"
-        and not (bundle / "_CodeSignature").exists()
-        and not (bundle / "embedded.mobileprovision").exists(),
-        "Unexpected bundle or signing material",
+        and sdk in {"iphoneos", "iphonesimulator"},
+        "Unexpected product bundle",
     )
+    debug_host = configuration == "Debug" and sdk == "iphonesimulator"
+    verify_product(bundle, "Roomwork", simulator=sdk == "iphonesimulator", host_work=work if debug_host else None)
     binary = bundle / "Roomwork"
-    expected = "arm64" if sdk == "iphoneos" else "x86_64"
-    require(capture("xcrun", "lipo", "-archs", str(binary)).split() == [expected], "Unexpected executable architecture")
-    inspect_binary(binary)
-    print(f"Verified unsigned {sdk} {expected} bundle, executable SHA256 {sha256(binary.read_bytes()).hexdigest()}")
+    print(f"Verified {sdk} arm64 executable SHA256 {sha256(binary.read_bytes()).hexdigest()}")
     return bundle
 
 
 def device(work):
+    info = json.loads((work / "build.json").read_text())
+    require("priorDeviceBuild" not in info and "unsignedDeviceExecutable" not in info, "Unexpected prior device record")
     xcode(work, "device", "generic/platform=iOS", "-configuration", "Release", "build")
-    app(work, "iphoneos")
+    binary = app(work, "iphoneos") / "Roomwork"
+    info["unsignedDeviceExecutable"] = sha256(binary.read_bytes()).hexdigest()
+    (work / "build.json").write_text(json.dumps(info))
 
 
-def continuation_slot():
+def reviewed_slot():
     expected = {
         "GITHUB_REPOSITORY": "loadxf/Roomwork",
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "5",
+        "GITHUB_RUN_NUMBER": "6",
+        "RUNNER_OS": "macOS",
+        "RUNNER_ARCH": "ARM64",
+        "ROOMWORK_PRIVATE": "true",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_JOB": "ios",
         "GITHUB_WORKFLOW_REF": "loadxf/Roomwork/.github/workflows/roomwork-ios.yml@refs/heads/ios/core-test",
-        "ROOMWORK_PUSH_BASE": JOB4["commit"],
+        "ROOMWORK_PUSH_BASE": PARENT,
         "DEVELOPER_DIR": "/Applications/Xcode_26.6.app/Contents/Developer",
     }
-    return all(os.environ.get(key) == value for key, value in expected.items())
-
-
-def same_toolchain(info):
+    sha = os.environ.get("GITHUB_SHA", "")
     return (
-        info["commit"] == os.environ["GITHUB_SHA"] != JOB4["commit"]
-        and info["xcode"] == "Xcode 26.6\nBuild version 17F113"
-        and info["iosSDK"] == info["simulatorSDK"] == info["runtime"] == "26.5"
-        and info["arch"] == "x86_64"
-        and info["macOS"] == "26.7.3"
-        and info["swift"] == "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"
+        bool(re.fullmatch("[a-f0-9]{40}", sha))
+        and sha != PARENT
+        and all(os.environ.get(key) == value for key, value in expected.items())
     )
 
 
@@ -512,29 +734,158 @@ def bound_inputs(names):
         data = path.read_bytes()
         if name == "core/ios/CI/apple.py":
             # Include the complete recipe, zeroing only this manifest's own digest slot.
-            if data.count(CONTINUATION_SHA256.encode()) != 1:
+            if data.count(SLOT_SHA256.encode()) != 1:
                 return False
-            data = data.replace(CONTINUATION_SHA256.encode(), b"0" * 64, 1)
+            data = data.replace(SLOT_SHA256.encode(), b"0" * 64, 1)
         digest = sha256(data).hexdigest()
         manifest.update(f"{digest}  {name}\n".encode())
         prior.update(f"{PRIOR_RECIPES.get(name, digest)}  {name}\n".encode())
-    return manifest.hexdigest() == CONTINUATION_SHA256 and prior.hexdigest() == JOB4["ciManifestSHA256"]
+    return manifest.hexdigest() == SLOT_SHA256 and prior.hexdigest() == PARENT_MANIFEST
 
 
-def resolve_device(work):
-    record = work / "build.json"
-    info = json.loads(record.read_text())
-    require("priorDeviceBuild" not in info, "Unexpected prior device record")
-    if continuation_slot() and same_toolchain(info):
-        names = checkout_names()
-        if bound_inputs(names):
-            (work / "bound-inputs").write_text(json.dumps(names))
-            info["priorDeviceBuild"] = JOB4
-            record.write_text(json.dumps(info))
-            print("No device build in this job. Prior unsigned device evidence:", json.dumps(JOB4), flush=True)
-            return
-    print("Building and verifying unsigned generic iOS Release in this job.", flush=True)
-    device(work)
+def verify_plugin(host, target):
+    directory = host / "PlugIns"
+    plugin = directory / (target + ".xctest")
+    require(
+        directory.resolve() == directory
+        and directory.is_dir()
+        and list(directory.iterdir()) == [plugin]
+        and plugin.resolve() == plugin
+        and (plugin / target).is_file(),
+        f"Unexpected hosted {target} layout",
+    )
+    metadata = bundle_info(plugin)
+    require(
+        metadata.get("DTPlatformName", "iphonesimulator") == "iphonesimulator"
+        and metadata["CFBundleExecutable"] == target
+        and metadata["CFBundleIdentifier"] == "local.roomwork." + target,
+        f"Wrong test bundle for {target}",
+    )
+    verify_product(plugin, target)
+
+
+def host_chunks(path, size):
+    with path.open("rb") as source:
+        while size:
+            block = source.read(min(size, 65536))
+            require(block, "Short Debug host read")
+            size -= len(block)
+            yield block
+        require(not source.read(1), "Growing Debug host file")
+
+
+def host_inventory(root):
+    # Include directories so an extra empty container or a redirected subtree cannot disappear in comparison.
+    files = {}
+    pending = [root]
+    remaining = 256 * 1024 * 1024
+    while pending:
+        for path in pending.pop().iterdir():
+            entry = path.lstat()
+            name = path.relative_to(root).as_posix()
+            require(len(files) < 2048 and path.resolve() == path and not path.is_symlink(), "Unsafe Debug host path")
+            if stat.S_ISDIR(entry.st_mode):
+                pending.append(path)
+                files[name] = None
+                continue
+            remaining -= entry.st_size
+            require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and remaining >= 0, "Unsafe Debug host file")
+            digest = sha256()
+            for block in host_chunks(path, entry.st_size):
+                digest.update(block)
+            files[name] = digest.digest()
+    return files
+
+
+def verify_host_view(work, bundle, reported):
+    require(
+        reviewed_slot() and float((work / "deadline").read_text()) - time.time() > 150,
+        "Hosted verification outside reviewed slot or launch budget",
+    )
+    require(bundle == work / "DerivedData/Build/Products/Debug-iphonesimulator/Roomwork.app", "Wrong Debug host")
+    names = json.loads((work / "bound-inputs").read_text())
+    require(bound_inputs(names), "Unreviewed hosted test inputs")
+    before = host_inventory(bundle)
+    plugin = "PlugIns/RoomworkTests.xctest"
+    fixtures = {
+        name.split("/")[-1]: sha256((ROOT.parents[1] / name).read_bytes()).digest()
+        for name in names
+        if name.startswith("core/ios/RoomworkTests/Fixtures/")
+    }
+    expected = {
+        "PlugIns",
+        plugin,
+        plugin + "/Fixtures",
+        plugin + "/Info.plist",
+        plugin + "/RoomworkTests",
+        plugin + "/_CodeSignature",
+        plugin + "/_CodeSignature/CodeResources",
+    }
+    expected.update(plugin + "/Fixtures/" + name for name in fixtures)
+    require(
+        fixtures
+        and reported <= expected
+        and {name for name in before if name.split("/")[0] == "PlugIns"} == expected
+        and all(before[plugin + "/Fixtures/" + name] == digest for name, digest in fixtures.items()),
+        "Unexpected hosted unit contents",
+    )
+    verify_plugin(bundle, "RoomworkTests")
+    # Preserve every other entry, including any Frameworks. The original seal and host executable are never rewritten.
+    kept = {name: digest for name, digest in before.items() if name not in expected}
+    seal = bundle / "_CodeSignature/CodeResources"
+    require(seal.stat().st_size <= LIMIT, "Oversized Debug resource seal")
+    try:
+        resources = plistlib.loads(seal.read_bytes())
+    except (plistlib.InvalidFileException, ValueError, ExpatError):
+        raise SystemExit("Malformed Debug resource seal") from None
+    require(
+        isinstance(resources, dict)
+        and isinstance(resources.get("files2"), dict)
+        and "Assets.car" in resources["files2"]
+        and set(resources) <= {"files", "files2", "rules", "rules2"}
+        and all(
+            name in {"Info.plist", "Roomwork", "PkgInfo", "_CodeSignature/CodeResources"} or name in resources["files2"]
+            for name, digest in kept.items()
+            if digest is not None
+        )
+        and all(
+            name == "_CodeSignature"
+            or (name == "Frameworks" or name.startswith("Frameworks/"))
+            and any(item.startswith(name + "/") for item in resources["files2"])
+            for name, digest in kept.items()
+            if digest is None
+        )
+        and all(
+            isinstance(resources.get(key, {}), dict) and set(resources.get(key, {})) <= kept.keys()
+            for key in ("files", "files2")
+        ),
+        "Inconsistent Debug host seal",
+    )
+    view = work / "sealed-host"
+    view.mkdir()
+    copy = view / "Roomwork.app"
+    copy.mkdir()
+    remaining = 256 * 1024 * 1024
+    for name, digest in kept.items():
+        source = bundle / name
+        target = copy / name
+        if digest is None:
+            target.mkdir()
+            continue
+        entry = source.lstat()
+        remaining -= entry.st_size
+        require(
+            remaining >= 0 and source.resolve() == source and stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1,
+            "Changed Debug host path",
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(target, flags, entry.st_mode & 0o700), "wb") as dst:
+            for block in host_chunks(source, entry.st_size):
+                dst.write(block)
+    require(host_inventory(copy) == kept, "Debug host copy mismatch")
+    capture("codesign", "--verify", "--strict", str(copy))
+    require(host_inventory(copy) == kept and host_inventory(bundle) == before, "Debug host changed during verification")
+    print("Strict verification passed on identical sealed host bytes. Hosted unit verified separately.", flush=True)
 
 
 def verify_debug(bundle, links):
@@ -543,38 +894,38 @@ def verify_debug(bundle, links):
         "Unexpected Debug trampoline. Recheck ENABLE_DEBUG_DYLIB.",
     )
     runner = bundle.parent / "RoomworkUITests-Runner.app"
+    # Toolchain plists may omit DTPlatformName. The ARM64 Mach-O platform is mandatory for every product.
+    runner_info = bundle_info(runner)
+    require(
+        runner_info.get("DTPlatformName", "iphonesimulator") == "iphonesimulator"
+        and runner_info["CFBundleIdentifier"] == "local.roomwork.RoomworkUITests.xctrunner"
+        and runner_info["CFBundleExecutable"] in {"RoomworkUITests-Runner", "XCTRunner"},
+        "Unexpected UI test harness",
+    )
+    verify_product(runner, runner_info["CFBundleExecutable"], harness=True)
     for host, target in ((bundle, "RoomworkTests"), (runner, "RoomworkUITests")):
-        plugin = host / "PlugIns" / (target + ".xctest")
-        require((plugin / target).is_file() and (plugin / "Info.plist").is_file(), f"Missing hosted {target} bundle")
-        metadata = plistlib.loads((plugin / "Info.plist").read_bytes())
-        require(
-            metadata["CFBundleExecutable"] == target and metadata["CFBundleIdentifier"] == "local.roomwork." + target,
-            f"Wrong test bundle for {target}",
-        )
+        verify_plugin(host, target)
     print("Direct Debug executable and both hosted XCTest bundles confirmed")
 
 
 def launch(work):
     phone = (work / "destination").read_text()
     destination = "platform=iOS Simulator,id=" + phone
-    xcode(work, "simulator-build", destination, "-configuration", "Debug", "ARCHS=x86_64", "build-for-testing")
+    require(
+        not (work / "DerivedData").exists() and not (work / "DerivedData").is_symlink(), "Expected fresh Debug products"
+    )
+    xcode(work, "simulator-build", destination, "-configuration", "Debug", "build-for-testing")
     bundle = app(work, "iphonesimulator", "Debug")
     verify_debug(bundle, capture("xcrun", "otool", "-L", str(bundle / "Roomwork")))
-    for target, directory in [
-        ("RoomworkTests", bundle),
-        ("RoomworkUITests", bundle.parent / "RoomworkUITests-Runner.app"),
-    ]:
-        inspect_binary(directory / "PlugIns" / (target + ".xctest") / target)
     remaining = int(float((work / "deadline").read_text()) - time.time())
     pending = work / "boot-pending"
-    if pending.exists() or continuation_slot():
-        require(pending.read_text() == phone, "Simulator selection changed before boot confirmation")
-        limit = min(270, remaining - 150)
-        require(limit > 0, "Insufficient time to confirm simulator readiness before launch")
-        print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
-        capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
-        remaining = int(float((work / "deadline").read_text()) - time.time())
-        print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
+    require(pending.read_text() == phone, "Simulator selection changed before boot confirmation")
+    limit = min(270, remaining - 150)
+    require(limit > 0, "Insufficient time to confirm simulator readiness before launch")
+    print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
+    capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
+    remaining = int(float((work / "deadline").read_text()) - time.time())
+    print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
     require(remaining >= 150, "Too little time for a bounded launch and failure diagnostics")
     capture("xcrun", "simctl", "install", phone, str(bundle), timeout=60)
     identifier = "local.roomwork.Roomwork"
@@ -625,7 +976,6 @@ def test(work):
         destination,
         "-configuration",
         "Debug",
-        "ARCHS=x86_64",
         "-parallel-testing-enabled",
         "NO",
         "-only-testing:RoomworkTests",
@@ -634,6 +984,8 @@ def test(work):
         str(work / "tests.xcresult"),
         "test-without-building",
     )
+    # Preserve suite evidence even if either Release build later exhausts the job.
+    checked_results(work)
 
 
 def required_tests():
@@ -705,6 +1057,8 @@ PART_LABELS = {"Roomwork": "executable", "Info.plist": "Info.plist", "PkgInfo": 
 
 
 def part_label(name):
+    if name == "_CodeSignature/CodeResources":
+        return "resource-seal"
     if name in PART_LABELS:
         return PART_LABELS[name]
     if re.fullmatch(r"AppIcon(20|29|40|57|60|72|76|83\.5)x\1(?:@[123]x)?(?:~(?:iphone|ipad))?\.png", name):
@@ -729,6 +1083,19 @@ def validate_part(name, data):
                 not any(marker.encode(enc) in data for enc in ("utf-8", "utf-16le", "utf-16be")),
                 f"Archive refused [{category}] {label}",
             )
+    if label == "resource-seal":
+        seal = plistlib.loads(data)
+        require(
+            isinstance(seal, dict)
+            and set(seal) <= {"files", "files2", "rules", "rules2"}
+            and "files2" in seal
+            and all(
+                isinstance(seal.get(k, {}), dict)
+                and all(name in PART_LABELS or part_label(name) == "icon" for name in seal.get(k, {}))
+                for k in ("files", "files2")
+            ),
+            "Archive refused [signature-content] resource-seal",
+        )
     if label == "icon":
         require(data.startswith(b"\x89PNG\r\n\x1a\n"), "Archive refused [invalid-icon] icon")
     if label == "executable":
@@ -740,70 +1107,80 @@ def package(bundle, destination, info):
     try:
         require(not bundle.is_symlink() and bundle.resolve() == bundle, "Archive refused [linked] bundle")
         parts = sorted(bundle.iterdir())
+        seal = bundle / "_CodeSignature"
+        if seal in parts:
+            require(
+                not seal.is_symlink() and seal.is_dir() and list(seal.iterdir()) == [seal / "CodeResources"],
+                "Archive refused [signature-layout] resource-seal",
+            )
+            parts[parts.index(seal)] = seal / "CodeResources"
         size = 0
         for file in parts:
-            label = part_label(file.name)
-            require(bundle_name(file.name), "Archive refused [unexpected-entry] unknown")
+            name = file.relative_to(bundle).as_posix()
+            label = part_label(name)
+            require(bundle_name(name), "Archive refused [unexpected-entry] unknown")
             require(not file.is_symlink(), f"Archive refused [linked] {label}")
             require(file.is_file(), f"Archive refused [not-regular] {label}")
             stat = file.stat()
             require(stat.st_nlink == 1, f"Archive refused [hardlink] {label}")
             size += stat.st_size
-        names = {file.name for file in parts}
+        names = {file.relative_to(bundle).as_posix() for file in parts}
         for name in ("Roomwork", "Info.plist", "Assets.car"):
             require(name in names, f"Archive refused [missing-entry] {PART_LABELS[name]}")
         require(size <= LIMIT, "Archive refused [app-size] bundle")
         for file in parts:
-            label = part_label(file.name)
-            validate_part(file.name, file.read_bytes())
+            name = file.relative_to(bundle).as_posix()
+            label = part_label(name)
+            validate_part(name, file.read_bytes())
+        require("_CodeSignature/CodeResources" in names, "Archive refused [missing-entry] resource-seal")
         label = "archive"
-        write_archive(parts, destination, info)
-    except (OSError, BadZipFile, RuntimeError, ValueError):
+        write_archive(bundle, parts, destination, info)
+    except (OSError, BadZipFile, RuntimeError, ValueError, plistlib.InvalidFileException):
         raise SystemExit(f"Archive refused [io] {label}") from None
 
 
-def write_archive(parts, destination, info):
+def write_archive(bundle, parts, destination, info):
     destination.mkdir()
     archive = destination / "Roomwork-simulator.zip"
     with ZipFile(archive, "x", compression=ZIP_DEFLATED) as files:
         for file in parts:
-            files.write(file, "Roomwork.app/" + file.name)
+            files.write(file, "Roomwork.app/" + file.relative_to(bundle).as_posix())
     with ZipFile(archive) as files:
         require(files.testzip() is None, "Archive refused [integrity] archive")
     report = destination / "tests.json"
     report.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    require(archive.stat().st_size + report.stat().st_size < LIMIT, "Archive refused [evidence-size] archive")
     lines = [f"{sha256(file.read_bytes()).hexdigest()}  {file.name}" for file in (archive, report)]
-    (destination / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+    sums = ("\n".join(lines) + "\n").encode()
+    require(
+        archive.stat().st_size + report.stat().st_size + len(sums) < LIMIT, "Archive refused [evidence-size] archive"
+    )
+    (destination / "SHA256SUMS").write_bytes(sums)
     print("\n".join(lines))
 
 
-def evidence(work):
+def checked_results(work):
     def results(kind):
         return json.loads(
             capture("xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(work / "tests.xcresult"))
         )
 
+    return verify_tests(results("summary"), results("tests"))
+
+
+def evidence(work):
     info = json.loads((work / "build.json").read_text())
-    info.update(verify_tests(results("summary"), results("tests")))
-    if "priorDeviceBuild" in info:
-        require(
-            info["priorDeviceBuild"] == JOB4
-            and continuation_slot()
-            and same_toolchain(info)
-            and bound_inputs(json.loads((work / "bound-inputs").read_text())),
-            "Prior device evidence no longer matches this build",
-        )
-        print("Simulator report includes prior job 4 evidence only for the device build.")
-    else:
-        info["unsignedDeviceExecutable"] = sha256((app(work, "iphoneos") / "Roomwork").read_bytes()).hexdigest()
+    info.update(checked_results(work))
+    require("priorDeviceBuild" not in info and "unsignedDeviceExecutable" in info, "Fresh device evidence missing")
+    require(
+        info["unsignedDeviceExecutable"] == sha256((app(work, "iphoneos") / "Roomwork").read_bytes()).hexdigest(),
+        "Device executable changed",
+    )
     xcode(
         work,
         "simulator-release",
         "generic/platform=iOS Simulator",
         "-configuration",
         "Release",
-        "ARCHS=x86_64",
         "ONLY_ACTIVE_ARCH=YES",
         "SWIFT_SERIALIZE_DEBUGGING_OPTIONS=NO",
         "GCC_GENERATE_DEBUGGING_SYMBOLS=NO",
@@ -813,7 +1190,15 @@ def evidence(work):
         "STRIP_STYLE=all",
         "build",
     )
-    package(app(work, "iphonesimulator"), work / "evidence", info)
+    bundle = app(work, "iphonesimulator")
+    require(bound_inputs(json.loads((work / "bound-inputs").read_text())), "Build inputs changed")
+    print("Reviewed input digest verified after build", SLOT_SHA256, flush=True)
+    info.update(
+        simulatorSigning="ad hoc only",
+        simulatorExecutable=sha256((bundle / "Roomwork").read_bytes()).hexdigest(),
+        normalizedInputsSHA256=SLOT_SHA256,
+    )
+    package(bundle, work / "evidence", info)
 
 
 def cleanup(work):
@@ -821,23 +1206,39 @@ def cleanup(work):
     if destination.is_file():
         phone = destination.read_text()
         require(re.fullmatch(r"[A-Fa-f0-9-]{36}", phone), "Invalid simulator selection")
+        start = time.monotonic()
         try:
             capture("xcrun", "simctl", "shutdown", phone, timeout=15)
-        except SystemExit as original:
-            try:
-                inventory = json.loads(capture("xcrun", "simctl", "list", "devices", "-j", timeout=10))
-                states = [p["state"] for group in inventory["devices"].values() for p in group if p["udid"] == phone]
-            except (SystemExit, KeyError, AttributeError, ValueError, TypeError):
-                raise original from None
-            if states != ["Shutdown"]:
-                raise
-            print("Selected iPhone already shut down")
+            request = "succeeded"
+        except CommandTimeout:
+            request = "timeout"
+        except SystemExit:
+            request = "failed"
+        except OSError:
+            request = "unavailable"
+        probe = time.monotonic()
+        print(f"Shutdown request={request} limit=15s elapsed={probe - start:.1f}s", flush=True)
+        if request == "succeeded":
+            print("Shutdown verification=not-needed", flush=True)
+            return
+        try:
+            inventory = json.loads(capture("xcrun", "simctl", "list", "devices", "-j", timeout=10))
+            states = [p["state"] for group in inventory["devices"].values() for p in group if p["udid"] == phone]
+            state = "confirmed" if states == ["Shutdown"] else "unconfirmed"
+        except CommandTimeout:
+            state = "timeout"
+        except SystemExit:
+            state = "failed"
+        except (OSError, KeyError, AttributeError, ValueError, TypeError, RecursionError):
+            state = "unavailable"
+        print(f"Shutdown verification={state} limit=10s elapsed={time.monotonic() - probe:.1f}s", flush=True)
+        require(state == "confirmed", "Simulator shutdown failed. Termination unconfirmed.")
 
 
 if __name__ == "__main__":
     steps = {
         "prepare": prepare,
-        "device": resolve_device,
+        "device": device,
         "launch": launch,
         "test": test,
         "evidence": evidence,
@@ -846,8 +1247,17 @@ if __name__ == "__main__":
     try:
         work = Path(os.environ["RUNNER_TEMP"]).resolve() / "roomwork"
         phase = sys.argv[1]
+        if phase != "cleanup":
+            require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
         if phase not in ("prepare", "cleanup"):
             capture_end = float((work / "deadline").read_text()) + DIAGNOSTIC_SECONDS
         steps[phase](work)
-    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        plistlib.InvalidFileException,
+        subprocess.TimeoutExpired,
+    ) as error:
         raise SystemExit(f"Apple check failed ({type(error).__name__}). No raw diagnostics exported.") from None
