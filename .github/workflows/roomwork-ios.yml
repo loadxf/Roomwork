@@ -19,16 +19,17 @@ jobs:
         working-directory: core/ios
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      ROOMWORK_PUSH_BASE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 1
         with:
           persist-credentials: false
-      - name: Verify Apple toolchain and boot an available iPhone
+      - name: Verify Apple toolchain and start iPhone boot
         run: python3 -I -B CI/apple.py prepare
-      - name: Build unsigned generic iOS device app
+      - name: Check prior job 4 device evidence or build unsigned iOS Release
         run: python3 -I -B CI/apple.py device
-      - name: Check Debug bundles and launch the offline pairing screen
+      - name: Build and check Debug bundles, confirm boot and launch offline pairing
         run: python3 -I -B CI/apple.py launch
       - name: Run RoomworkTests and RoomworkUITests offline
         run: python3 -I -B CI/apple.py test

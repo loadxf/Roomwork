@@ -1,4 +1,4 @@
-"""One unsigned Apple build and offline XCTest run. Only summarized evidence leaves runner temp."""
+"""Unsigned Apple checks and offline XCTest. Only summarized evidence leaves runner temp."""
 
 import json
 import os
@@ -24,6 +24,27 @@ INVENTORY_SECONDS = 120
 # Preserve the swiftc probe, boot, bootstatus and the existing minimum launch window.
 POST_INVENTORY_SECONDS = 30 + 30 + 270 + 150
 capture_end = None
+
+# One continuation of job 4. The device step passed before the simulator build timed out.
+JOB4 = {
+    "builtInThisJob": False,
+    "run": 52550189863,
+    "job": 162590200305,
+    "attempt": 1,
+    "jobConclusion": "failure",
+    "deviceStep": "success",
+    "commit": "a4b345d183a0188e548838118607998fea0459ae",
+    "tree": "febd13df53af5f56cff5418519a39ad48b148aef",
+    "ciManifestSHA256": "a3f98f52b6dbf58fe6e9b7cb67301d4d3f380172508e3c2b5bc078ac8097e1dc",
+    "diagnosticsSHA256": "fa44202fc5b0f387a6ded36b78ef1e92c48b424c82d4bcdd746eaab50353430d",
+    "unsignedReleaseArm64SHA256": "5ba8ce74c8368b00315fc422604aa95e844ada06ec651d2a634fe200b7e31cfc",
+}
+INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
+PRIOR_RECIPES = {
+    ".github/workflows/roomwork-ios.yml": "114f61a75df45f740b0c7d6eb5cf6473bdf4da1f7e67c662d872bdeb01cb613f",
+    "core/ios/CI/apple.py": "6ef340d4a10e0d94c9704feb13fa182639521885ea19d474b0fc23eb11b6d9d4",
+}
+CONTINUATION_SHA256 = "44d2a96486d5e410e72184eaa79f096eae161e01090692e5243b62ed42d6c328"
 
 
 def require(test, message):
@@ -138,6 +159,10 @@ def prepare(work):
     (work / "destination").write_text(phone["udid"])
     if phone["state"] != "Booted":
         capture("xcrun", "simctl", "boot", phone["udid"])
+    if continuation_slot():
+        (work / "boot-pending").write_text(phone["udid"])
+        print("Boot requested. Readiness required after Debug compilation.", flush=True)
+        return
     capture("xcrun", "simctl", "bootstatus", phone["udid"], "-b", timeout=270)
     print("iPhone boot confirmed")
     print(f"Build time remaining after boot={max(0, int(deadline - time.time()))}s", flush=True)
@@ -428,6 +453,90 @@ def device(work):
     app(work, "iphoneos")
 
 
+def continuation_slot():
+    expected = {
+        "GITHUB_REPOSITORY": "loadxf/Roomwork",
+        "GITHUB_REPOSITORY_ID": "1516185299",
+        "GITHUB_REF": "refs/heads/ios/core-test",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_NUMBER": "5",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_JOB": "ios",
+        "GITHUB_WORKFLOW_REF": "loadxf/Roomwork/.github/workflows/roomwork-ios.yml@refs/heads/ios/core-test",
+        "ROOMWORK_PUSH_BASE": JOB4["commit"],
+        "DEVELOPER_DIR": "/Applications/Xcode_26.6.app/Contents/Developer",
+    }
+    return all(os.environ.get(key) == value for key, value in expected.items())
+
+
+def same_toolchain(info):
+    return (
+        info["commit"] == os.environ["GITHUB_SHA"] != JOB4["commit"]
+        and info["xcode"] == "Xcode 26.6\nBuild version 17F113"
+        and info["iosSDK"] == info["simulatorSDK"] == info["runtime"] == "26.5"
+        and info["arch"] == "x86_64"
+        and info["macOS"] == "26.7.3"
+        and info["swift"] == "Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"
+    )
+
+
+def checkout_names():
+    # Inspect the clean checkout before Xcode creates any local workspace metadata.
+    root = ROOT.parents[1]
+    pending = [root]
+    names = []
+    while pending:
+        for path in pending.pop().iterdir():
+            if path.is_symlink():
+                return []
+            name = path.relative_to(root).as_posix()
+            if path.is_dir():
+                if name != ".git":
+                    pending.append(path)
+            elif not path.is_file() or not re.fullmatch(r"[A-Za-z0-9._/-]+", name):
+                return []
+            elif name != "README.md":
+                names.append(name)
+    return sorted(names)
+
+
+def bound_inputs(names):
+    if len(names) != 34 or sha256("".join(name + "\n" for name in names).encode()).hexdigest() != INPUT_NAMES_SHA256:
+        return False
+    manifest = sha256()
+    prior = sha256()
+    for name in names:
+        path = ROOT.parents[1] / name
+        if path.resolve() != path or not path.is_file() or path.stat().st_size >= 512_000:
+            return False
+        data = path.read_bytes()
+        if name == "core/ios/CI/apple.py":
+            # Include the complete recipe, zeroing only this manifest's own digest slot.
+            if data.count(CONTINUATION_SHA256.encode()) != 1:
+                return False
+            data = data.replace(CONTINUATION_SHA256.encode(), b"0" * 64, 1)
+        digest = sha256(data).hexdigest()
+        manifest.update(f"{digest}  {name}\n".encode())
+        prior.update(f"{PRIOR_RECIPES.get(name, digest)}  {name}\n".encode())
+    return manifest.hexdigest() == CONTINUATION_SHA256 and prior.hexdigest() == JOB4["ciManifestSHA256"]
+
+
+def resolve_device(work):
+    record = work / "build.json"
+    info = json.loads(record.read_text())
+    require("priorDeviceBuild" not in info, "Unexpected prior device record")
+    if continuation_slot() and same_toolchain(info):
+        names = checkout_names()
+        if bound_inputs(names):
+            (work / "bound-inputs").write_text(json.dumps(names))
+            info["priorDeviceBuild"] = JOB4
+            record.write_text(json.dumps(info))
+            print("No device build in this job. Prior unsigned device evidence:", json.dumps(JOB4), flush=True)
+            return
+    print("Building and verifying unsigned generic iOS Release in this job.", flush=True)
+    device(work)
+
+
 def verify_debug(bundle, links):
     require(
         "Roomwork.debug.dylib" not in links and not (bundle / "Roomwork.debug.dylib").exists(),
@@ -457,6 +566,15 @@ def launch(work):
     ]:
         inspect_binary(directory / "PlugIns" / (target + ".xctest") / target)
     remaining = int(float((work / "deadline").read_text()) - time.time())
+    pending = work / "boot-pending"
+    if pending.exists() or continuation_slot():
+        require(pending.read_text() == phone, "Simulator selection changed before boot confirmation")
+        limit = min(270, remaining - 150)
+        require(limit > 0, "Insufficient time to confirm simulator readiness before launch")
+        print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
+        capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
+        remaining = int(float((work / "deadline").read_text()) - time.time())
+        print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
     require(remaining >= 150, "Too little time for a bounded launch and failure diagnostics")
     capture("xcrun", "simctl", "install", phone, str(bundle), timeout=60)
     identifier = "local.roomwork.Roomwork"
@@ -668,7 +786,17 @@ def evidence(work):
 
     info = json.loads((work / "build.json").read_text())
     info.update(verify_tests(results("summary"), results("tests")))
-    info["unsignedDeviceExecutable"] = sha256((app(work, "iphoneos") / "Roomwork").read_bytes()).hexdigest()
+    if "priorDeviceBuild" in info:
+        require(
+            info["priorDeviceBuild"] == JOB4
+            and continuation_slot()
+            and same_toolchain(info)
+            and bound_inputs(json.loads((work / "bound-inputs").read_text())),
+            "Prior device evidence no longer matches this build",
+        )
+        print("Simulator report includes prior job 4 evidence only for the device build.")
+    else:
+        info["unsignedDeviceExecutable"] = sha256((app(work, "iphoneos") / "Roomwork").read_bytes()).hexdigest()
     xcode(
         work,
         "simulator-release",
@@ -709,7 +837,7 @@ def cleanup(work):
 if __name__ == "__main__":
     steps = {
         "prepare": prepare,
-        "device": device,
+        "device": resolve_device,
         "launch": launch,
         "test": test,
         "evidence": evidence,
