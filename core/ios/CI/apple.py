@@ -1,4 +1,4 @@
-"""Unsigned device build and locally signed Simulator XCTest. Only summarized evidence leaves runner temp."""
+"""One private Debug Simulator launch observation. Full qualification is outside this command surface."""
 
 import json
 import os
@@ -31,22 +31,24 @@ SIMULATOR = [
     "PROVISIONING_PROFILE_SPECIFIER=",
 ]
 LIMIT = 12 * 1024 * 1024
-BUILD_SECONDS = 885
-DIAGNOSTIC_SECONDS = 45
+# The nine-minute step includes startup, build, observation, termination and diagnostics.
+BUILD_SECONDS = 500
+DIAGNOSTIC_SECONDS = 35
 INVENTORY_SECONDS = 120
-# Preserve the swiftc probe, boot, bootstatus and the existing minimum launch window.
-POST_INVENTORY_SECONDS = 30 + 30 + 270 + 150
+PAIRING_SECONDS = 63  # 60s polling, a final 2s stability check and rounding.
+LAUNCH_SECONDS = 95  # Install and container lookup share the time above PAIRING_SECONDS.
+POST_INVENTORY_SECONDS = 30 + 30 + 180 + LAUNCH_SECONDS
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "4bfc5d26bfe551c152b933b222b78ae698df9401"
-PARENT_MANIFEST = "85656b4581ee66a8ad6379371340be977eb7b6e81570c63bee0fe425f4efa2a5"
+PARENT = "3fbc737d05edef735e3656c4553e93a203295344"
+PARENT_MANIFEST = "2acc2bcca6c501d38fb0bd36a2de7015919caa2b3cf25d2920c55cd6842c8689"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "53f6dd44241028bd7f88d8743c94b6594f6df59302116c7606178bc1e2cc07ad",
-    "core/ios/CI/apple.py": "0d2af0faedebbfa35745a07027fb2df6a6d76a64267dfcbc9ab3f5d7ca6f3e34",
+    ".github/workflows/roomwork-ios.yml": "4021fe82c3a621e94ec1cd6203419d7b47b47e4ae983a5cee40bbc2d4a771d62",
+    "core/ios/CI/apple.py": "2fc1d0d44bee47da3888528667cf78e791fe36bd8b55ba6c563529279e8609a9",
 }
-SLOT_SHA256 = "413bbae9c042b88bfbf4dfd5cabf630f1a952b338f37e4716141fa93c6fac251"
+SLOT_SHA256 = "947d2e51403a3bc2d9ade2194faf4d7e5cf00bf86ad87dd5fb54c8c0cb3b72f7"
 
 
 def require(test, message):
@@ -193,6 +195,11 @@ def prepare(work):
     (work / "deadline").write_text(str(deadline))
     sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch("[a-f0-9]{40}", sha) and capture("git", "rev-parse", "HEAD") == sha, "Wrong revision")
+    # A shallow checkout still contains the commit header. Reject a merge or a multi-commit push.
+    header = capture("git", "cat-file", "commit", "HEAD").partition("\n\n")[0]
+    require(
+        [line for line in header.splitlines() if line.startswith("parent ")] == ["parent " + PARENT], "Wrong parent"
+    )
     require(
         capture("git", "rev-parse", "HEAD:README.md") == "74d0cc82a135f25e90ab20dbf8ff3dd7b4b0f480",
         "Unexpected inherited README",
@@ -379,7 +386,8 @@ def report_crash(work, started):
     # Access only this job's private simulator and its result bundle. Never crawl host profiles.
     bundle = work / "tests.xcresult"
     diagnostics = work / "diagnostics"
-    if bundle.is_dir():
+    has_result = bundle.is_dir()
+    if has_result:
         try:
             capture(
                 "xcrun",
@@ -396,7 +404,13 @@ def report_crash(work, started):
             print("No exportable test diagnostics")
     end = time.time()
     possible = None
-    if diagnostics.is_dir():
+    available = diagnostics.is_dir()
+    print(
+        f"Crash source={'job-diagnostics' if available else 'unavailable'} "
+        f"result_bundle={'present' if has_result else 'absent'}",
+        flush=True,
+    )
+    if available:
         for path in diagnostics.rglob("Roomwork*.ips"):
             if (
                 path.is_symlink()
@@ -433,7 +447,11 @@ def report_crash(work, started):
                 'process == "Roomwork"',
                 timeout=8,
             )
-            print("Simulator log categories", classify(output[-65536:]))
+            if output:
+                sample = output[-65536:] if len(output) <= 65536 else output[-65536:].partition("\n")[2]
+                print("Simulator log categories", launch_signals(sample))
+            else:
+                print("Simulator log empty")
         except SystemExit:
             print("Simulator log unavailable")
     print("No complete matching crash report. Cause unconfirmed.")
@@ -684,7 +702,8 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "6",
+        "GITHUB_RUN_NUMBER": "7",
+        "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
         "ROOMWORK_PRIVATE": "true",
@@ -698,6 +717,7 @@ def reviewed_slot():
     return (
         bool(re.fullmatch("[a-f0-9]{40}", sha))
         and sha != PARENT
+        and sha == os.environ.get("GITHUB_WORKFLOW_SHA")
         and all(os.environ.get(key) == value for key, value in expected.items())
     )
 
@@ -908,6 +928,65 @@ def verify_debug(bundle, links):
     print("Direct Debug executable and both hosted XCTest bundles confirmed")
 
 
+def launch_marker(marker):
+    if not marker.is_file():
+        return "absent"
+    with marker.open("rb") as source:
+        return "ready" if source.read(6) == b"ready" else "invalid"
+
+
+def launch_observation(process, marker, ready_checks, tick):
+    # This child is the console client. Its exit status cannot establish the app's PID or cause of death.
+    code = process.poll()
+    if code is None:
+        state = "running"
+    elif code < 0:
+        state = "signal"
+    else:
+        state = "exit-zero" if code == 0 else "exit-nonzero"
+    try:
+        snapshot = launch_marker(marker)
+    except OSError:
+        snapshot = "unreadable"
+    print(
+        f"Launch observation console={state} marker={snapshot} ready_checks={ready_checks} "
+        f"wait={time.monotonic() - tick:.1f}s",
+        flush=True,
+    )
+
+
+def launch_signals(text):
+    matches = classify(text)
+    labels = [tag for tag in matches if tag not in {"loader", "exception"}]
+    # A dyld frame can accompany an unrelated exception. Treat only complete diagnostic headers as such.
+    complete = text.rpartition("\n")[0]
+    prefix = r"(?im)^dyld(?:\[[0-9]+\])?:[ \t]+"
+    if re.search(prefix + r"Library not loaded:[ \t]+\S", complete):
+        labels.append("loader-library-text")
+    elif re.search(prefix + r"Symbol not found:[ \t]+\S", complete):
+        labels.append("loader-symbol-text")
+    elif "loader" in matches:
+        labels.append("loader-mention")
+    folded = text.casefold()
+    for pattern, label in (
+        ("fatal error", "fatal-error-text"),
+        ("uncaught exception", "uncaught-exception-text"),
+        ("exc_bad_access", "bad-access-text"),
+    ):
+        if pattern in folded:
+            labels.append(label)
+    return labels
+
+
+def launch_output(console, window):
+    data, sample, partial = log_tail(console)
+    print(
+        f"Launch diagnostics {window} sample={sample} partial={partial}",
+        launch_signals(data.decode(errors="replace")),
+        flush=True,
+    )
+
+
 def launch(work):
     phone = (work / "destination").read_text()
     destination = "platform=iOS Simulator,id=" + phone
@@ -917,21 +996,32 @@ def launch(work):
     xcode(work, "simulator-build", destination, "-configuration", "Debug", "build-for-testing")
     bundle = app(work, "iphonesimulator", "Debug")
     verify_debug(bundle, capture("xcrun", "otool", "-L", str(bundle / "Roomwork")))
-    remaining = int(float((work / "deadline").read_text()) - time.time())
+    deadline = float((work / "deadline").read_text())
+    remaining = int(deadline - time.time())
     pending = work / "boot-pending"
     require(pending.read_text() == phone, "Simulator selection changed before boot confirmation")
-    limit = min(270, remaining - 150)
+    limit = min(270, remaining - LAUNCH_SECONDS)
     require(limit > 0, "Insufficient time to confirm simulator readiness before launch")
     print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
     capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
-    remaining = int(float((work / "deadline").read_text()) - time.time())
+    remaining = int(deadline - time.time())
     print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
-    require(remaining >= 150, "Too little time for a bounded launch and failure diagnostics")
-    capture("xcrun", "simctl", "install", phone, str(bundle), timeout=60)
+    require(remaining >= LAUNCH_SECONDS, "Too little time for a bounded launch and failure diagnostics")
+    require(bound_inputs(json.loads((work / "bound-inputs").read_text())), "Build inputs changed")
+    print("Reviewed input digest verified after Debug build", SLOT_SHA256, flush=True)
+
+    def setup_limit(seconds):
+        limit = min(seconds, int(deadline - time.time()) - PAIRING_SECONDS)
+        require(limit > 0, "Simulator setup exhausted the pairing reserve")
+        return limit
+
+    capture("xcrun", "simctl", "install", phone, str(bundle), timeout=setup_limit(60))
     identifier = "local.roomwork.Roomwork"
     console = work / "fixture-console.log"
     stamp = str(uuid4()).upper()
-    container = Path(capture("xcrun", "simctl", "get_app_container", phone, identifier, "data"))
+    container = Path(
+        capture("xcrun", "simctl", "get_app_container", phone, identifier, "data", timeout=setup_limit(30))
+    )
     require(container.is_absolute() and container.is_dir(), "Missing simulator data container")
     marker = container / "Library/Caches" / stamp
     command = [
@@ -946,23 +1036,33 @@ def launch(work):
         stamp,
     ]
     started = time.time()
+    require(deadline - started >= PAIRING_SECONDS, "Insufficient time for a complete pairing observation")
     with console.open("xb") as output:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
         stable = False
+        ready_checks = 0
+        tick = time.monotonic()
+
+        def ready():
+            nonlocal ready_checks
+            if launch_marker(marker) != "ready":
+                return False
+            ready_checks += 1
+            return True
+
         try:
-            ready = stable_launch(process, lambda: marker.is_file() and marker.read_bytes() == b"ready", 60)
-            stable = ready and process.poll() is None
-            require(stable, "The installed Debug app did not stay alive at offline pairing")
+            stable = stable_launch(process, ready, 60) and process.poll() is None
+            require(stable, "Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
         finally:
+            if not stable:
+                secondary("Launch observation", lambda: launch_observation(process, marker, ready_checks, tick))
+                secondary("Launch diagnosis", lambda: launch_output(console, "before-termination"))
             terminated = secondary(
                 "App termination", lambda: capture("xcrun", "simctl", "terminate", phone, identifier, timeout=10)
             )
             closed = secondary("Console teardown", lambda: end_process(process))
             if not stable or not terminated or not closed:
-                secondary(
-                    "Launch diagnosis",
-                    lambda: print("Launch diagnostics", classify(console.read_text(errors="replace")), flush=True),
-                )
+                secondary("Launch diagnosis", lambda: launch_output(console, "through-teardown"))
                 secondary("Crash diagnosis", lambda: report_crash(work, started))
         require(terminated and closed, "Simulator launch teardown could not be confirmed")
     print("Offline pairing visible and stable. Simulator app terminated successfully.")
@@ -1235,23 +1335,25 @@ def cleanup(work):
         require(state == "confirmed", "Simulator shutdown failed. Termination unconfirmed.")
 
 
-if __name__ == "__main__":
-    steps = {
-        "prepare": prepare,
-        "device": device,
-        "launch": launch,
-        "test": test,
-        "evidence": evidence,
-        "cleanup": cleanup,
-    }
+def main(phase, work):
+    global capture_end
+    require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
+    if phase == "cleanup":
+        return cleanup(work)
+    require(phase == "observe", "Only the single launch observation is enabled")
+    print("Launch observation only. No XCTest execution, device build, Release package or upload.", flush=True)
+    capture_end = time.time() + BUILD_SECONDS + DIAGNOSTIC_SECONDS
     try:
-        work = Path(os.environ["RUNNER_TEMP"]).resolve() / "roomwork"
-        phase = sys.argv[1]
-        if phase != "cleanup":
-            require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
-        if phase not in ("prepare", "cleanup"):
-            capture_end = float((work / "deadline").read_text()) + DIAGNOSTIC_SECONDS
-        steps[phase](work)
+        prepare(work)  # Exclusive directory creation prevents another observation in this job.
+        launch(work)
+    finally:
+        capture_end = None
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 2, "Expected one observation command")
+        main(sys.argv[1], Path(os.environ["RUNNER_TEMP"]).resolve() / "roomwork")
     except (
         OSError,
         ValueError,
