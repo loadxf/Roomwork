@@ -1,4 +1,4 @@
-"""One private Debug Simulator launch observation. Full qualification is outside this command surface."""
+"""Qualify one reviewed iOS revision on a disposable Apple silicon simulator."""
 
 import json
 import os
@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -31,24 +32,25 @@ SIMULATOR = [
     "PROVISIONING_PROFILE_SPECIFIER=",
 ]
 LIMIT = 12 * 1024 * 1024
-# The nine-minute step includes startup, build, observation, termination and diagnostics.
-BUILD_SECONDS = 500
-DIAGNOSTIC_SECONDS = 35
+# Inside the 21-minute step reserve 45 seconds for diagnostics and 15 for startup and exit.
+BUILD_SECONDS = 1200
+DIAGNOSTIC_SECONDS = 45
 INVENTORY_SECONDS = 120
+INSTALL_SECONDS = 180
 PAIRING_SECONDS = 63  # 60s polling, a final 2s stability check and rounding.
 LAUNCH_SECONDS = 95  # Install and container lookup share the time above PAIRING_SECONDS.
 POST_INVENTORY_SECONDS = 30 + 30 + 180 + LAUNCH_SECONDS
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "3fbc737d05edef735e3656c4553e93a203295344"
-PARENT_MANIFEST = "2acc2bcca6c501d38fb0bd36a2de7015919caa2b3cf25d2920c55cd6842c8689"
+PARENT = "484edbd60c9ed436aab6010b5d9bafe8a1683f5a"
+PARENT_MANIFEST = "a9ee1572b2cff6b7cc82a9ab37a74ac2b3ff4d0a0bca5c4cf35096ac0454c35e"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "4021fe82c3a621e94ec1cd6203419d7b47b47e4ae983a5cee40bbc2d4a771d62",
-    "core/ios/CI/apple.py": "2fc1d0d44bee47da3888528667cf78e791fe36bd8b55ba6c563529279e8609a9",
+    ".github/workflows/roomwork-ios.yml": "d1022221adf045c102399636cf62e9dccc0fb395ad57aad245740cdbfae02324",
+    "core/ios/CI/apple.py": "0f4ec39e0bb1679d3557e85d99768393ca07c0904f21522e1a7464aff740168a",
 }
-SLOT_SHA256 = "947d2e51403a3bc2d9ade2194faf4d7e5cf00bf86ad87dd5fb54c8c0cb3b72f7"
+SLOT_SHA256 = "0e178bbb12079bf93a92ff197571b712cf94897185c7b668ad871088d11a5ed4"
 
 
 def require(test, message):
@@ -58,6 +60,22 @@ def require(test, message):
 
 class CommandTimeout(SystemExit):
     """Keep the timeout distinct from a nonzero command exit without parsing stderr."""
+
+
+@contextmanager
+def stage(name, limit=None):
+    start = time.monotonic()
+    detail = "" if limit is None else f" limit={limit}s"
+    print(f"Phase {name} start{detail}", flush=True)
+    status = "failed"
+    try:
+        yield
+        status = "passed"
+    except (CommandTimeout, subprocess.TimeoutExpired):
+        status = "timeout"
+        raise
+    finally:
+        print(f"Phase {name} {status} elapsed={time.monotonic() - start:.1f}s{detail}", flush=True)
 
 
 class HostedAddition(SystemExit):
@@ -637,7 +655,7 @@ def xcode(work, name, destination, *args):
             if name == "simulator-tests":
                 secondary("XCTest diagnosis", lambda: failed_result(work))
                 secondary("Crash diagnosis", lambda: report_crash(work, started))
-            raise SystemExit("Build deadline exceeded") from None
+            raise CommandTimeout("Build deadline exceeded") from None
     raw = log_tail(log)[0].decode(errors="replace")
     counts = re.findall(r"Executed \d+ tests?, with \d+ failures?", raw)
     print("\n".join(dict.fromkeys(counts)))
@@ -702,7 +720,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "7",
+        "GITHUB_RUN_NUMBER": "8",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -993,9 +1011,10 @@ def launch(work):
     require(
         not (work / "DerivedData").exists() and not (work / "DerivedData").is_symlink(), "Expected fresh Debug products"
     )
-    xcode(work, "simulator-build", destination, "-configuration", "Debug", "build-for-testing")
-    bundle = app(work, "iphonesimulator", "Debug")
-    verify_debug(bundle, capture("xcrun", "otool", "-L", str(bundle / "Roomwork")))
+    with stage("simulator-debug"):
+        xcode(work, "simulator-build", destination, "-configuration", "Debug", "build-for-testing")
+        bundle = app(work, "iphonesimulator", "Debug")
+        verify_debug(bundle, capture("xcrun", "otool", "-L", str(bundle / "Roomwork")))
     deadline = float((work / "deadline").read_text())
     remaining = int(deadline - time.time())
     pending = work / "boot-pending"
@@ -1003,7 +1022,8 @@ def launch(work):
     limit = min(270, remaining - LAUNCH_SECONDS)
     require(limit > 0, "Insufficient time to confirm simulator readiness before launch")
     print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
-    capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
+    with stage("boot-confirm", limit):
+        capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
     remaining = int(deadline - time.time())
     print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
     require(remaining >= LAUNCH_SECONDS, "Too little time for a bounded launch and failure diagnostics")
@@ -1015,14 +1035,16 @@ def launch(work):
         require(limit > 0, "Simulator setup exhausted the pairing reserve")
         return limit
 
-    capture("xcrun", "simctl", "install", phone, str(bundle), timeout=setup_limit(60))
+    limit = setup_limit(INSTALL_SECONDS)
+    with stage("install", limit):
+        capture("xcrun", "simctl", "install", phone, str(bundle), timeout=limit)
     identifier = "local.roomwork.Roomwork"
     console = work / "fixture-console.log"
     stamp = str(uuid4()).upper()
-    container = Path(
-        capture("xcrun", "simctl", "get_app_container", phone, identifier, "data", timeout=setup_limit(30))
-    )
-    require(container.is_absolute() and container.is_dir(), "Missing simulator data container")
+    limit = setup_limit(30)
+    with stage("container-lookup", limit):
+        container = Path(capture("xcrun", "simctl", "get_app_container", phone, identifier, "data", timeout=limit))
+        require(container.is_absolute() and container.is_dir(), "Missing simulator data container")
     marker = container / "Library/Caches" / stamp
     command = [
         "/usr/bin/xcrun",
@@ -1038,7 +1060,8 @@ def launch(work):
     started = time.time()
     require(deadline - started >= PAIRING_SECONDS, "Insufficient time for a complete pairing observation")
     with console.open("xb") as output:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        with stage("launch-console"):
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
         stable = False
         ready_checks = 0
         tick = time.monotonic()
@@ -1051,8 +1074,11 @@ def launch(work):
             return True
 
         try:
-            stable = stable_launch(process, ready, 60) and process.poll() is None
-            require(stable, "Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
+            with stage("marker-stability", 62):
+                stable = stable_launch(process, ready, 60) and process.poll() is None
+                if not stable:
+                    error = CommandTimeout if not ready_checks and time.monotonic() - tick >= 60 else SystemExit
+                    raise error("Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
         finally:
             if not stable:
                 secondary("Launch observation", lambda: launch_observation(process, marker, ready_checks, tick))
@@ -1298,7 +1324,22 @@ def evidence(work):
         simulatorExecutable=sha256((bundle / "Roomwork").read_bytes()).hexdigest(),
         normalizedInputsSHA256=SLOT_SHA256,
     )
-    package(bundle, work / "evidence", info)
+    with stage("package"):
+        package(bundle, work / "evidence", info)
+
+
+def upload_digest(work):
+    require(bound_inputs(json.loads((work / "bound-inputs").read_text())), "Build inputs changed")
+    root = work / "evidence"
+    files = [root / name for name in ("Roomwork-simulator.zip", "tests.json", "SHA256SUMS")]
+    require(root.resolve() == root and set(root.iterdir()) == set(files), "Unexpected evidence layout")
+    for path in files:
+        require(path.resolve() == path and path.is_file() and path.stat().st_nlink == 1, "Invalid evidence file")
+    # Leave space under the 12 MiB cap for the three-entry, uncompressed artifact wrapper.
+    require(sum(p.stat().st_size for p in files) <= LIMIT - 4096, "Evidence exceeds upload budget")
+    sums = "".join(f"{sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files[:2]).encode()
+    require(files[2].read_bytes() == sums, "Evidence checksum mismatch")
+    return sha256(sums).hexdigest()
 
 
 def cleanup(work):
@@ -1339,20 +1380,40 @@ def main(phase, work):
     global capture_end
     require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
     if phase == "cleanup":
-        return cleanup(work)
-    require(phase == "observe", "Only the single launch observation is enabled")
-    print("Launch observation only. No XCTest execution, device build, Release package or upload.", flush=True)
+        with stage("shutdown"):
+            cleanup(work)
+        outcome = os.environ.get("ROOMWORK_QUALIFICATION")
+        require(outcome in {"success", "failure", "cancelled", "skipped"}, "Missing qualification status")
+        if outcome == "success":
+            with stage("upload-check"):
+                require((work / "destination").is_file(), "Missing shutdown target")
+                require(upload_digest(work) == os.environ.get("ROOMWORK_PACKAGE_SHA256"), "Upload receipt mismatch")
+        return
+    require(phase == "qualify", "Only full qualification is enabled")
     capture_end = time.time() + BUILD_SECONDS + DIAGNOSTIC_SECONDS
     try:
-        prepare(work)  # Exclusive directory creation prevents another observation in this job.
-        launch(work)
+        with stage("prepare"):
+            prepare(work)  # Exclusive work directory prevents a second run in this job.
+        with stage("launch"):
+            launch(work)
+        with stage("xctest"):
+            test(work)
+        with stage("unsigned-device"):
+            device(work)
+        with stage("simulator-release"):
+            evidence(work)
+        with stage("qualification-receipt"):
+            digest = upload_digest(work)
+            require(time.time() <= capture_end - DIAGNOSTIC_SECONDS, "Qualification exceeded build budget")
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                output.write(f"package_sha256={digest}\n")
     finally:
         capture_end = None
 
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 2, "Expected one observation command")
+        require(len(sys.argv) == 2, "Expected one qualification command")
         main(sys.argv[1], Path(os.environ["RUNNER_TEMP"]).resolve() / "roomwork")
     except (
         OSError,
