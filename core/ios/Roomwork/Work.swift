@@ -2,6 +2,8 @@ import SwiftUI
 
 struct WorkView: View {
     @Environment(Workspace.self) private var store
+    @Binding var selectedTab: DeskTab
+    @State private var abandoning: Mutation?
     var body: some View {
         Page(title: "Work", audience: "Your private overview") {
             if let data = store.inbox {
@@ -11,20 +13,33 @@ struct WorkView: View {
                     Heading("Response missing")
                     Text("Check activity before retrying. Only the original request can be replayed.")
                     Text(verbatim: command.review(in: data)).font(.body.weight(.medium))
+                    if let destination = data.rooms.first(where: { command.path == "/rooms/\($0.id)/notes" }) {
+                        NavigationLink("Check notes in \(destination.name)", value: Route.room(destination.id))
+                            .frame(minHeight: 44)
+                    } else {
+                        Button("Check activity") { Task { await store.refresh() } }.frame(minHeight: 44)
+                    }
                     Button("Retry this exact request") { Task { await store.resumeCommand() } }
                         .buttonStyle(Primary()).disabled(store.offline || !data.localOnly)
+                    Button("Remove retry after checking activity") { abandoning = command }
+                        .disabled(store.offline || store.reconciledCommand != command.id).frame(minHeight: 44)
                     Divider()
                 }
+                ForEach(store.local?.rejectedStops ?? []) { stop in
+                    WarningLine("Stop not accepted for \(stop.id), revision \(stop.revision). Work may continue.")
+                    Button("Check current activity") { Task { await store.refresh() } }.frame(minHeight: 44)
+                    Button("Dismiss this Stop notice") { store.acknowledgeStop(stop) }
+                        .disabled(store.offline).frame(minHeight: 44)
+                }
                 if !data.runnerAvailable { WarningLine("Runner unavailable. Review work here or check the runner on desktop.") }
-                ProposalRows(roomId: nil)
                 if work.isEmpty && requests.isEmpty && store.proposals.isEmpty {
                     Text("Start a project").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Text("Create a room, then ask PM for a change. You decide what the project receives.")
                     if !data.rooms.contains(where: \.project) {
                         NavigationLink("Create project", value: Route.create).buttonStyle(Primary())
                     }
-                    NavigationLink("Message PM privately") { PMView() }.frame(minHeight: 44)
-                    NavigationLink("Save a personal item") { PersonalView() }.frame(minHeight: 44)
+                    Button("Message PM privately") { selectedTab = .pm }.frame(minHeight: 44)
+                    Button("Save a personal item") { selectedTab = .personal }.frame(minHeight: 44)
                 } else {
                     let needs = work.filter(\.needsAttention)
                     if !needs.isEmpty || !requests.isEmpty {
@@ -41,6 +56,9 @@ struct WorkView: View {
                         Heading("In progress")
                         rows(running, data: data)
                     }
+                }
+                ProposalRows(roomId: nil)
+                if !work.isEmpty {
                     let recent = work.filter { !$0.waiting && !$0.needsAttention }
                     if !recent.isEmpty {
                         Heading("Recent results")
@@ -48,6 +66,13 @@ struct WorkView: View {
                     }
                 }
             }
+        }
+        .confirmationDialog("Remove the saved retry?", isPresented: Binding(
+            get: { abandoning != nil }, set: { if !$0 { abandoning = nil } }
+        ), titleVisibility: .visible, presenting: abandoning) { command in
+            Button("Remove retry", role: .destructive) { store.abandon(command.id) }
+        } message: { _ in
+            Text("Check the original destination first. The request may already have succeeded. Removing this retry won’t undo it or cancel any pending Stop.")
         }
     }
 
@@ -109,19 +134,35 @@ struct GoalRow: View {
     }
 }
 
+struct StopControl: View {
+    let target: String
+    let action: () -> Void
+    @Environment(Workspace.self) private var store
+
+    var body: some View {
+        let label = store.offline ? "Queue Stop" : "Stop"
+        Button(action: action) {
+            Label(label, systemImage: "stop.fill")
+                .font(.headline).frame(minHeight: 44).padding(.horizontal, 12)
+                .foregroundStyle(Color.danger)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.danger))
+                .contentShape(Rectangle())
+        }.accessibilityLabel(Text(verbatim: "\(label) · \(target)"))
+    }
+}
+
 struct StopButton: View {
     let goal: Objective
     @Environment(Workspace.self) private var store
     var body: some View {
         if store.pending.contains(where: { $0.id == goal.id }) {
             Label("Stop pending", systemImage: "clock").foregroundStyle(Color.danger)
+        } else if store.canStop(goal) {
+            StopControl(target: "attempt \(goal.attempt) · \(goal.releasedText)") {
+                Task { await store.stop(goal) }
+            }
         } else {
-            Button { Task { await store.stop(goal) } } label: {
-                Label(store.offline ? "Queue Stop" : "Stop", systemImage: "stop.fill")
-                    .font(.headline).frame(minHeight: 44).padding(.horizontal, 12)
-                    .foregroundStyle(Color.danger)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.danger))
-            }.accessibilityHint(Text(verbatim: "Stop attempt \(goal.attempt) for \(goal.releasedText)"))
+            Text("Attempt changed or unavailable. Refresh the project room.").font(.subheadline).foregroundStyle(Color.danger)
         }
     }
 }
@@ -175,8 +216,9 @@ struct GoalView: View {
                     Text("No replacement attempt until the service confirms termination. Check the runner on desktop.")
                 }
                 Button("Check status") { Task { await store.refresh(); await store.loadRoom(roomId) } }.frame(minHeight: 44)
-            } else if snapshot != nil || store.offline {
+            } else if snapshot != nil || store.offline || store.deniedRooms.contains(roomId) {
                 Text("This task is unavailable. Refresh access or check Work on desktop.")
+                Button("Check room access") { Task { await store.loadRoom(roomId) } }.frame(minHeight: 44)
             } else { ProgressView("Checking room access…") }
         }
         .safeAreaInset(edge: .bottom) {

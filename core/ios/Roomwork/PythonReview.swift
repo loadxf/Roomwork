@@ -1,16 +1,55 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
+
+struct LiteralEditor: UIViewRepresentable {
+    @Binding var buffer: PythonBuffer
+    let label: String
+
+    final class Editing: NSObject, UITextViewDelegate {
+        var buffer: Binding<PythonBuffer>
+        init(buffer: Binding<PythonBuffer>) { self.buffer = buffer }
+        func textViewDidChange(_ textView: UITextView) {
+            if !buffer.wrappedValue.text.utf8.elementsEqual(textView.text.utf8) {
+                buffer.wrappedValue.edit(textView.text)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Editing { Editing(buffer: $buffer) }
+    func makeUIView(context: Context) -> UITextView {
+        let editor = UITextView()
+        editor.delegate = context.coordinator
+        editor.accessibilityLabel = label
+        Self.configure(editor)
+        return editor
+    }
+    static func configure(_ editor: UITextView) {
+        editor.smartQuotesType = .no
+        editor.smartDashesType = .no
+        editor.smartInsertDeleteType = .no
+        editor.autocorrectionType = .no
+        editor.autocapitalizationType = .none
+        editor.spellCheckingType = .no
+        editor.allowsEditingTextAttributes = false
+        editor.adjustsFontForContentSizeCategory = true
+        editor.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 16, weight: .regular))
+    }
+    func updateUIView(_ editor: UITextView, context: Context) {
+        context.coordinator.buffer = $buffer
+        if !editor.text.utf8.elementsEqual(buffer.text.utf8) { editor.text = buffer.text }
+    }
+}
 
 struct ManualView: View {
     let intakeId, roomId: String
     let starts: Set<Int>
     @Environment(Workspace.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var source = ""
-    @State private var replacement = ""
+    @State private var source = PythonBuffer()
+    @State private var replacement = PythonBuffer()
     @State private var names = ""
     @State private var importing = false
-    @State private var fileIssue: String?
     @State private var preview: ProposalPreview?
     @State private var confirm = false
     @State private var readingCandidate = false
@@ -23,13 +62,19 @@ struct ManualView: View {
 
     private func input(_ item: Intake) -> ManualInput {
         ManualInput(intakeId: intakeId, intakeRevision: item.revision, roomId: roomId,
-                    spans: item.spans.filter { starts.contains($0.id) }, source: source,
-                    manualCandidate: replacement, requiredIdentifiers: identifiers)
+                    spans: item.spans.filter { starts.contains($0.id) }, source: source.text,
+                    manualCandidate: replacement.text, requiredIdentifiers: identifiers)
     }
 
     var body: some View {
         Page(title: preview == nil ? "Manual replacement" : "Review manual check", audience: "Private review on this phone") {
-            if let room, let item = intake, item.open {
+            if let issue = store.capabilityIssue ?? store.proposalIssue { WarningLine(issue) }
+            if store.capabilities?.manualAvailable == false {
+                WarningLine("Manual checks unavailable. Check the runner on desktop and refresh before releasing.")
+            }
+            if let room, let issue = store.sharingIssue(room) {
+                WarningLine(issue)
+            } else if let room, let item = intake, item.open {
                 if let decision = store.local?.decision {
                     WarningLine("Decision pending. Check Work after refresh. Don’t submit again.")
                     if let date = decision.expiresAt.instant { Text("Grant expires \(date, style: .time)") }
@@ -40,7 +85,7 @@ struct ManualView: View {
                     editor(item, room: room)
                 }
             } else {
-                Text("This request is no longer open. Check Work for proposals visible to this device.")
+                WarningLine("The room is unavailable or the request has changed. Return to Private PM for a fresh review.")
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "py") ?? .plainText]) { result in
@@ -54,12 +99,14 @@ struct ManualView: View {
                       let count = properties.fileSize, (1...32768).contains(count) else { throw Failure.input }
                 let file = try FileHandle(forReadingFrom: url)
                 defer { file.closeFile() }
-                guard let bytes = try file.read(upToCount: 32769), bytes.count == count,
-                      let text = String(data: bytes, encoding: .utf8), ManualInput.validText(text)
-                else { throw Failure.input }
-                if readingCandidate { replacement = text } else { source = text }
-                fileIssue = nil
-            } catch { fileIssue = "Choose a readable UTF-8 .py file up to 32,768 bytes or paste the text." }
+                guard let bytes = try file.read(upToCount: 32769), bytes.count == count else { throw Failure.input }
+                if readingCandidate { try replacement.accept(bytes) } else { try source.accept(bytes) }
+            } catch {
+                let cancelled = (error as? CocoaError)?.code == .userCancelled || error is CancellationError
+                if readingCandidate { replacement.importFailed(cancelled: cancelled) }
+                else { source.importFailed(cancelled: cancelled) }
+                if !cancelled { preview = nil }
+            }
         }
         .confirmationDialog("Release this exact manual proposal?", isPresented: $confirm, titleVisibility: .visible) {
             if let packet = preview, let item = intake, let room {
@@ -74,13 +121,12 @@ struct ManualView: View {
         Heading(room.name)
         Text(verbatim: input(item).released)
         Text("Only this phone will see the proposal. The owner service stores both texts in plaintext when you request a preview. Use synthetic Python only. Leaving this screen discards unsent file edits.")
-        if let fileIssue { WarningLine(fileIssue) }
         codeField("Original source.py", text: $source, candidate: false)
-        if replacement.isEmpty && !source.isEmpty {
-            Button("Start replacement from original") { replacement = source }.frame(minHeight: 44)
+        if replacement.text.isEmpty && !source.text.isEmpty {
+            Button("Start replacement from original") { replacement.edit(source.text) }.frame(minHeight: 44)
         }
         codeField("Your complete replacement", text: $replacement, candidate: true)
-        if !replacement.isEmpty && replacement.utf8.elementsEqual(source.utf8) {
+        if !replacement.text.isEmpty && replacement.text.utf8.elementsEqual(source.text.utf8) {
             Text("Change the replacement before continuing.").foregroundStyle(Color.danger)
         }
         Heading("Required definitions")
@@ -96,25 +142,30 @@ struct ManualView: View {
         }.buttonStyle(Primary()).disabled(!store.canPrepare || (try? input(item).validate(against: item, room: room)) == nil)
     }
 
-    @ViewBuilder private func codeField(_ label: String, text: Binding<String>, candidate: Bool) -> some View {
+    @ViewBuilder private func codeField(_ label: String, text: Binding<PythonBuffer>, candidate: Bool) -> some View {
         Heading(label)
+        if text.wrappedValue.rejectedImport {
+            WarningLine("Import failed. Choose a readable UTF-8 .py file up to 32,768 bytes or enter valid text here.")
+        }
         Button(candidate ? "Choose replacement file" : "Choose original file") {
             readingCandidate = candidate
             importing = true
         }.frame(minHeight: 44)
-        TextEditor(text: text).font(.body.monospaced()).frame(minHeight: 180)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
+        LiteralEditor(buffer: text, label: label).frame(minHeight: 180)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.slate))
             .accessibilityLabel(Text(verbatim: label))
-        Text("\(text.wrappedValue.utf8.count) of 32,768 bytes").font(.caption.monospaced())
-        if !text.wrappedValue.isEmpty && !ManualInput.validText(text.wrappedValue) {
+        Text(verbatim: text.wrappedValue.summary).font(.caption.monospaced())
+        if !text.wrappedValue.text.isEmpty && !ManualInput.validText(text.wrappedValue.text) {
             WarningLine("Remove nonprinting characters or shorten this file.")
         }
     }
 
     @ViewBuilder private func review(_ packet: ProposalPreview, item: Intake, room: Room) -> some View {
+        let changed = packet.manifest.audienceEpoch != room.audienceEpoch
+            || !packet.manifest.roomName.utf8.elementsEqual(room.name.utf8)
+        if changed { WarningLine("Room or audience changed. Edit the files and request a fresh preview.") }
         Button("Decline and keep request private") { decide(packet, item, room, false) }
-            .frame(minHeight: 44).disabled(!store.writable)
+            .frame(minHeight: 44).disabled(!store.writable || changed)
         Text(verbatim: "Grant \(packet.grantId)\n\(packet.manifestDigest)").font(.caption.monospaced())
         if let expiry = packet.expiresAt.instant { Text("Expires \(expiry.formatted())") }
         ManifestContent(packet: packet.manifest, room: room)
@@ -125,7 +176,7 @@ struct ManualView: View {
         TimelineView(.periodic(from: .now, by: 1)) { timeline in
             if let expiry = packet.expiresAt.instant, expiry > timeline.date {
                 Button("Release to \(room.name) and check") { confirm = true }.buttonStyle(Primary())
-                    .disabled(!store.canPrepare || packet.manifest.audienceEpoch != room.audienceEpoch)
+                    .disabled(!store.canPrepare || changed)
             } else { WarningLine(Failure.expired.message) }
         }
     }
@@ -178,9 +229,9 @@ struct SourceBlock: View {
     let title, text, digest: String
     var diff = false
     var body: some View {
-        let lines = text.components(separatedBy: "\n")
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).map(String.init)
         Heading(title)
-        Text(verbatim: "\(text.utf8.count) bytes\n\(digest)").font(.caption.monospaced())
+        Text(verbatim: "\(PythonBuffer.describe(text))\n\(digest)").font(.caption.monospaced())
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(lines.indices, id: \.self) { number in
                 let line = lines[number]

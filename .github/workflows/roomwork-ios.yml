@@ -12,7 +12,7 @@ concurrency:
 jobs:
   ios:
     if: github.repository == 'loadxf/Roomwork' && github.event.repository.private
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     defaults:
       run:
@@ -21,20 +21,29 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 1
         with:
           persist-credentials: false
       - name: Verify Apple toolchain and boot an available iPhone
         run: python3 -I -B CI/apple.py prepare
       - name: Build unsigned generic iOS device app
         run: python3 -I -B CI/apple.py device
+      - name: Check Debug bundles and launch the offline pairing screen
+        run: python3 -I -B CI/apple.py launch
       - name: Run RoomworkTests and RoomworkUITests offline
         run: python3 -I -B CI/apple.py test
       - name: Verify both suites and package simulator evidence
         run: python3 -I -B CI/apple.py evidence
       - name: Retain private simulator evidence for one day
+        if: success()
+        timeout-minutes: 1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: roomwork-simulator-${{ github.sha }}
           path: ${{ runner.temp }}/roomwork/evidence/
           if-no-files-found: error
           retention-days: 1
+      - name: Shut down the disposable iPhone
+        if: always()
+        timeout-minutes: 1
+        run: python3 -I -B CI/apple.py cleanup

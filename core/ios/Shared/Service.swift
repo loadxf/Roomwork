@@ -1,11 +1,16 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
 
 enum Failure: Error, Equatable {
     case origin, input, unauthorized, denied, stale, expired, policy, runner, offline, insecure
-    case incompatible, unsafePreview, proof, storage, unknown, admin
+    case incompatible, unsafePreview, proof, storage, orphanedCredential, unknown, admin
 
     var message: String {
         switch self {
@@ -23,6 +28,7 @@ enum Failure: Error, Equatable {
         case .unsafePreview: return "These details don’t match your selection or local setup. Nothing was approved. Review again."
         case .proof: return "Proof is incomplete or belongs to another attempt. Refresh before relying on this result."
         case .storage: return "Couldn’t secure local data. Unlock the phone and check available space. Check activity on desktop."
+        case .orphanedCredential: return "An earlier pairing remains without its local records. Revoke the old phone on desktop, then reset here and pair with a new code."
         case .unknown: return "No reliable response. Check the current state before trying again."
         case .admin: return "This code belongs to the desktop. Revoke that device there and create a phone invitation."
         }
@@ -59,6 +65,43 @@ struct Mutation: Codable, Identifiable {
 struct NewRoom: Encodable {
     let name: String
     let coderName, checkerName: String?
+
+    static func validLabel(_ value: String) -> Bool {
+        value.unicodeScalars.count <= 64 && ManualInput.validText(value)
+            && value == value.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !value.unicodeScalars.contains { [9, 10, 13].contains($0.value) }
+    }
+
+    var distinctSpecialists: Bool {
+        let first = coderName ?? "Coder"
+        let second = checkerName ?? "Checker"
+        let coder = first.comparisonKey
+        let checker = second.comparisonKey
+        return Self.validLabel(first) && Self.validLabel(second)
+            && Set([coder, checker, "pm", "owner"]).count == 4 && coder != "checker" && checker != "coder"
+    }
+
+    func issue(in rooms: [Room]) -> String? {
+        if [name, coderName, checkerName].compactMap({ $0 }).contains(where: { !Self.validLabel($0) }) {
+            return "Use 1–64 printable characters with no tabs, line breaks or spaces at either end."
+        }
+        if !distinctSpecialists {
+            return "Choose distinct names. PM and Owner are reserved. Each specialist can use its own role name only."
+        }
+        if rooms.contains(where: { $0.name.comparisonKey == name.comparisonKey }) {
+            return "A room already uses this name. Choose a different project name."
+        }
+        return nil
+    }
+}
+
+extension String {
+    // Identity comparisons only. The service receives the text exactly as entered.
+    var comparisonKey: String {
+        precomposedStringWithCompatibilityMapping
+            .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
 }
 
 struct NoteInput: Encodable { let text: String; let audienceEpoch: Int }
@@ -87,10 +130,19 @@ struct Endpoint {
               parts.user == nil, parts.password == nil, parts.port == 8766,
               parts.path.isEmpty, parts.query == nil, parts.fragment == nil,
               text == "https://\(host):8766", parts.url?.absoluteString == text,
-              host.range(of: #"^([A-Za-z0-9-]+\.)*[A-Za-z0-9-]+$|^\[[a-fA-F0-9:]+\]$"#,
-                         options: .regularExpression) != nil
+              Self.validHost(host)
         else { throw Failure.origin }
         origin = text
+    }
+
+    private static func validHost(_ host: String) -> Bool {
+        if host.first == "[" && host.last == "]" {
+            let literal = String(host.dropFirst().dropLast())
+            guard literal.allSatisfy({ $0 == ":" || ($0.isASCII && $0.isHexDigit) }) else { return false }
+            var address = in6_addr()
+            return literal.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
+        }
+        return host.range(of: #"^([A-Za-z0-9-]+\.)*[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
     }
 
     func request(_ path: String, token: String?, mutation: Mutation?) throws -> URLRequest {
@@ -142,29 +194,36 @@ final class HTTPS: NSObject, Transport, URLSessionTaskDelegate {
     func send(_ request: URLRequest) async throws -> Data {
         do {
             let (data, response) = try await Self.session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.url == request.url else { throw Failure.insecure }
-            switch http.statusCode {
-            case 200:
-                if request.value(forHTTPHeaderField: "Accept") == "text/plain" {
-                    guard http.mimeType == "text/plain", http.value(forHTTPHeaderField: "Content-Disposition")
-                        == "attachment; filename=\"proposal.patch\"" else { throw Failure.proof }
-                } else if http.mimeType != "application/json" { throw Failure.incompatible }
-                return data
-            case 300..<400: throw Failure.insecure
-            case 401: throw Failure.unauthorized
-            case 403, 404: throw Failure.denied
-            case 409, 410: throw Failure.stale
-            case 422: throw Failure.policy
-            case 503: throw Failure.runner
-            default: throw Failure.unknown
-            }
+            try Self.validate(response, for: request)
+            try Task.checkCancellation()
+            return data
         } catch let error as URLError {
             switch error.code {
+            case .cancelled: throw CancellationError()
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
                  .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .appTransportSecurityRequiresSecureConnection:
                 throw Failure.insecure
             default: throw Failure.offline
             }
+        }
+    }
+
+    static func validate(_ response: URLResponse, for request: URLRequest) throws {
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              http.url?.scheme == "https" else { throw Failure.insecure }
+        switch http.statusCode {
+        case 200:
+            if request.value(forHTTPHeaderField: "Accept") == "text/plain" {
+                guard http.mimeType == "text/plain", http.value(forHTTPHeaderField: "Content-Disposition")
+                    == "attachment; filename=\"proposal.patch\"" else { throw Failure.proof }
+            } else if http.mimeType != "application/json" { throw Failure.incompatible }
+        case 300..<400: throw Failure.insecure
+        case 401: throw Failure.unauthorized
+        case 403, 404: throw Failure.denied
+        case 409, 410: throw Failure.stale
+        case 422: throw Failure.policy
+        case 503: throw Failure.runner
+        default: throw Failure.unknown
         }
     }
 }

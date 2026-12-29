@@ -54,14 +54,14 @@ struct NewRoomView: View {
             TextField("Checker", text: $checker).textFieldStyle(.roundedBorder)
             Text("Checks the exact candidate and records evidence. Leave names blank to use the role names.")
                 .foregroundStyle(Color.slate)
-            let invalid = [name, coder, checker].contains { $0.unicodeScalars.count > 64 || (!$0.isEmpty && !$0.hasText) }
-            if invalid { WarningLine("Use up to 64 characters per name. Remove blank spaces.") }
+            let input = NewRoom(name: name, coderName: coder.isEmpty ? nil : coder, checkerName: checker.isEmpty ? nil : checker)
+            let issue = input.issue(in: store.inbox?.rooms ?? [])
+            if let issue, !name.isEmpty || !coder.isEmpty || !checker.isEmpty { WarningLine(issue) }
             Button("Create project") {
-                let input = NewRoom(name: name, coderName: coder.isEmpty ? nil : coder, checkerName: checker.isEmpty ? nil : checker)
                 Task {
                     if await store.commit({ try Mutation("/rooms", input) }) { dismiss() }
                 }
-            }.buttonStyle(Primary()).disabled(!name.hasText || invalid || !store.writable)
+            }.buttonStyle(Primary()).disabled(issue != nil || !store.writable)
         }
     }
 }
@@ -113,11 +113,13 @@ struct PersonalView: View {
                         }
                     } label: {
                         HStack(alignment: .top) {
-                            Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                            Image(systemName: item.done ? "checkmark.circle.fill" : "circle").accessibilityHidden(true)
                             Text(verbatim: item.text).strikethrough(item.done).foregroundStyle(Color.ink)
                                 .multilineTextAlignment(.leading)
                         }.frame(minHeight: 44)
                     }
+                    .accessibilityIdentifier("checklist-" + item.id)
+                    .accessibilityLabel(Text(verbatim: item.text))
                     .accessibilityValue(item.done ? "Completed" : "Open")
                     .accessibilityHint(item.done ? "Mark open" : "Mark complete").disabled(!store.writable)
                     Divider()
@@ -143,6 +145,7 @@ struct RoomView: View {
              audience: room?.project == true ? "Project room · " + (room?.readers ?? "") : "Only you") {
             if let data = conversation, let room, data.room == room {
                 if room.project {
+                    if let issue = store.sharingIssue(room) { WarningLine(issue) }
                     Picker("Room view", selection: $chat) {
                         Text("Work").tag(false)
                         Text("Chat").tag(true)
@@ -176,13 +179,16 @@ struct RoomView: View {
                         Divider()
                     }
                 }
+            } else if store.deniedRooms.contains(id) {
+                WarningLine(Failure.denied.message)
+                Button("Check room access") { Task { await store.loadRoom(id) } }.frame(minHeight: 44)
             } else if store.offline || room == nil {
                 Text("Room unavailable. Check your connection and refresh.")
             } else { ProgressView("Loading room…") }
         }
         .task(id: store.lastSync) { await store.loadRoom(id) }
         .safeAreaInset(edge: .bottom) {
-            if let room, conversation?.room == room, chat || room.personal {
+            if let room, conversation?.room == room, store.sharingIssue(room) == nil, chat || room.personal {
                 let key = "note/\(id)/\(room.audienceEpoch)"
                 Composer(key: key, prompt: room.personal ? "A private thought" : "Write a room note",
                          action: room.personal ? "Save privately" : "Post to \(room.name)", shared: room.project) { text in
@@ -215,8 +221,3 @@ struct RoomView: View {
     }
 }
 
-extension Room {
-    func specialist(_ actor: String) -> Bot? {
-        bots.first { $0.role == actor.lowercased() || $0.name == actor }
-    }
-}

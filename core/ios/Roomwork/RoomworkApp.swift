@@ -5,6 +5,9 @@ import SwiftUI
 struct RoomworkApp: App {
     @State private var store: Workspace = {
         #if DEBUG && targetEnvironment(simulator)
+        if PairedFixture.enabled {
+            return Workspace(vault: PairedFixture(), transport: PairedTransport())
+        }
         if UnpairedFixture.enabled {
             return Workspace(vault: UnpairedFixture(), transport: UnpairedFixture())
         }
@@ -51,9 +54,103 @@ struct RoomworkApp: App {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+private final class PairedFixture: Vault {
+    static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("-OfflinePairedFixture") }
+    private var state: LocalState? = {
+        let phone = Device(token: UUID().uuidString, deviceId: "dev_demo", expiresAt: "2099-01-01T00:00:00Z", admin: false)
+        return LocalState(connection: Connection(origin: "https://fixture.invalid:8766", device: phone))
+    }()
+
+    func load() throws -> LocalState? { state }
+    func save(_ state: LocalState) throws { self.state = state }
+    func clear() throws { state = nil }
+}
+
+private actor PairedTransport: Transport {
+    private var snapshot: Data?
+
+    private struct Change: Decodable {
+        let expectedRevision: Int
+        let done: Bool
+    }
+
+    func send(_ request: URLRequest) async throws -> Data {
+        guard request.url?.host == "fixture.invalid", request.value(forHTTPHeaderField: "Authorization") != nil
+        else { throw Failure.denied }
+        if request.httpMethod == "POST" {
+            guard let body = request.httpBody, let snapshot,
+                  var inbox = try JSONSerialization.jsonObject(with: snapshot) as? [String: Any],
+                  var items = inbox["items"] as? [[String: Any]],
+                  let index = items.firstIndex(where: {
+                      guard let id = $0["item_id"] as? String else { return false }
+                      return request.url?.path == "/local/v1/private/items/" + id
+                  }) else { throw Failure.denied }
+            let change: Change = try Service.decode(body)
+            guard items[index]["revision"] as? Int == change.expectedRevision else { throw Failure.stale }
+            items[index]["done"] = change.done
+            items[index]["revision"] = change.expectedRevision + 1
+            inbox["items"] = items
+            self.snapshot = try JSONSerialization.data(withJSONObject: inbox)
+            return try JSONSerialization.data(withJSONObject: items[index])
+        }
+        guard request.httpMethod == "GET" else { throw Failure.offline }
+        let key: String
+        switch request.url?.path {
+        case "/local/v1/private/snapshot":
+            if let snapshot { return snapshot }
+            key = "FIXTURE_INBOX"
+        case "/proposal/v1/capabilities": key = "FIXTURE_CAPS"
+        case "/proposal/v1/proposals": key = "FIXTURE_LIST"
+        default: throw Failure.offline
+        }
+        guard let value = ProcessInfo.processInfo.environment[key] else { throw Failure.offline }
+        if key == "FIXTURE_INBOX" { snapshot = Data(value.utf8) }
+        return Data(value.utf8)
+    }
+}
+
+struct LaunchMarker {
+    private(set) var emitted = false
+
+    mutating func write(in directory: URL, id: UUID) throws {
+        guard !emitted else { return }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(id.uuidString)
+        let staging = directory.appendingPathComponent(UUID().uuidString)
+        try Data("ready".utf8).write(to: staging, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: staging)
+        do {
+            try handle.synchronize()
+        } catch {
+            // Preserve the original synchronization failure if close also fails.
+            try? handle.close()
+            throw error
+        }
+        try handle.close()
+        try FileManager.default.moveItem(at: staging, to: url)
+        emitted = true
+    }
+}
+
 private struct UnpairedFixture: Vault, Transport {
+    @MainActor private static var marker = LaunchMarker()
+    @MainActor static func markVisible() {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("-OfflinePairingFixture"),
+              let i = args.firstIndex(of: "-VerifySimulatorLaunch"), args.indices.contains(i + 1),
+              let id = UUID(uuidString: args[i + 1]),
+              let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        do {
+            try marker.write(in: directory, id: id)
+        } catch {
+            // The launch verifier fails without the marker. Never write to a closed console pipe.
+            return
+        }
+    }
+
     static var enabled: Bool {
         ProcessInfo.processInfo.arguments.contains("-OfflinePairingFixture")
+            || ProcessInfo.processInfo.environment["ROOMWORK_OFFLINE_TEST"] == "1"
             || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
     func load() throws -> LocalState? { nil }
@@ -101,6 +198,7 @@ struct PairView: View {
             #if DEBUG && targetEnvironment(simulator)
             if UnpairedFixture.enabled {
                 Text("Offline pairing fixture").accessibilityIdentifier("fixture")
+                    .onAppear { UnpairedFixture.markVisible() }
             }
             #endif
             PMMark()
@@ -111,6 +209,7 @@ struct PairView: View {
                 Text(verbatim: origin).font(.body.monospaced()).accessibilityIdentifier("destination")
                 Text("Confirm this address on your own desktop before entering its one-time phone code. Only use synthetic test data.")
                 Text("This phone gets all your private and project messages. It can create projects, share excerpts, retry and stop local work. Only desktop can invite other devices.")
+                    .accessibilityIdentifier("phone-scope")
                 SecureField("One-time phone code", text: $code)
                     .textContentType(.oneTimeCode).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation")
@@ -177,16 +276,20 @@ struct RootStack<Content: View>: View {
     }
 }
 
+enum DeskTab: Hashable { case work, pm, rooms, personal }
+
 struct Desk: View {
     @Environment(Workspace.self) private var store
+    @State private var selectedTab = DeskTab.work
     var body: some View {
         VStack(spacing: 0) {
             ConnectionBar()
-            TabView {
-                RootStack { WorkView() }.tabItem { Label("Work", systemImage: "tray.full") }
-                RootStack { PMView() }.tabItem { Label("Private PM", systemImage: "lock.bubble") }
-                RootStack { RoomsView() }.tabItem { Label("Rooms", systemImage: "door.left.hand.open") }
-                RootStack { PersonalView() }.tabItem { Label("Personal", systemImage: "checklist") }
+            TabView(selection: $selectedTab) {
+                RootStack { WorkView(selectedTab: $selectedTab) }
+                    .tabItem { Label("Work", systemImage: "tray.full") }.tag(DeskTab.work)
+                RootStack { PMView() }.tabItem { Label("Private PM", systemImage: "lock.bubble") }.tag(DeskTab.pm)
+                RootStack { RoomsView() }.tabItem { Label("Rooms", systemImage: "door.left.hand.open") }.tag(DeskTab.rooms)
+                RootStack { PersonalView() }.tabItem { Label("Personal", systemImage: "checklist") }.tag(DeskTab.personal)
             }
         }
         .background(Color.forest.ignoresSafeArea())
@@ -199,19 +302,51 @@ struct Desk: View {
 
 struct ConnectionBar: View {
     @Environment(Workspace.self) private var store
+    @Environment(\.dynamicTypeSize) private var size
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            #if DEBUG && targetEnvironment(simulator)
+            if PairedFixture.enabled { Text("Offline paired fixture").foregroundStyle(Color.orangeFlag) }
+            #endif
             HStack(spacing: 8) {
                 if store.offline {
-                    Label("Offline. Showing older data.", systemImage: "wifi.slash").foregroundStyle(Color.orangeFlag)
+                    Label(size.isAccessibilitySize ? "Offline" : "Offline · older data", systemImage: "wifi.slash")
+                        .accessibilityLabel("Offline, showing older data").foregroundStyle(Color.orangeFlag)
+                } else if size.isAccessibilitySize && !store.pending.isEmpty {
+                    Text("Stop pending").foregroundStyle(Color.orangeFlag)
                 } else if let date = store.lastSync {
-                    Text("Local test · Synced \(date, style: .time)").foregroundStyle(Color.ivory)
+                    if size.isAccessibilitySize {
+                        Text("Synced \(date, style: .time)").foregroundStyle(Color.ivory)
+                            .accessibilityLabel(Text("Local test. Synced \(date, style: .time)"))
+                    } else {
+                        Text("Local test · Synced \(date, style: .time)").foregroundStyle(Color.ivory)
+                    }
                 }
                 Spacer()
                 Button { Task { await store.refresh() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly).frame(width: 44, height: 44)
                 }.disabled(store.refreshing).foregroundStyle(Color.mintInk)
             }
+            if !store.pending.isEmpty || store.notice != nil || (store.local?.pending != nil && !store.busy)
+                || store.inbox?.localOnly == false {
+                HStack(alignment: .top, spacing: 8) {
+                    ScrollView { messages }
+                        .frame(maxHeight: size.isAccessibilitySize ? 104 : 88)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Connection details")
+                    if store.notice != nil {
+                        Button { store.notice = nil } label: {
+                            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }.accessibilityLabel("Dismiss message").foregroundStyle(Color.mintInk)
+                    }
+                }.padding(.bottom, 8)
+            }
+        }
+        .font(.footnote.weight(.medium)).padding(.horizontal, 16).background(Color.forest)
+    }
+
+    private var messages: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if !store.pending.isEmpty {
                 Text("Stop pending. Work may continue until confirmed.").foregroundStyle(Color.orangeFlag)
             }
@@ -222,15 +357,10 @@ struct ConnectionBar: View {
                 Text("Local runner or provider changed. New work is blocked.").foregroundStyle(Color.orangeFlag)
             }
             if let notice = store.notice {
-                HStack {
-                    Text(verbatim: notice).foregroundStyle(Color.ivory)
-                    Button { store.notice = nil } label: {
-                        Label("Dismiss message", systemImage: "xmark").labelStyle(.iconOnly).frame(width: 44, height: 44)
-                    }.foregroundStyle(Color.mintInk)
-                }.padding(.bottom, 8)
+                Text(verbatim: notice).foregroundStyle(Color.ivory)
             }
         }
-        .font(.footnote.weight(.medium)).padding(.horizontal, 16).background(Color.forest)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -238,7 +368,9 @@ struct ResetButton: View {
     @Environment(Workspace.self) private var store
     @State private var confirm = false
     var body: some View {
-        Button("Reset this phone", role: .destructive) { confirm = true }.frame(minHeight: 44)
+        Button(role: .destructive) { confirm = true } label: {
+            Text("Reset this phone").foregroundStyle(Color.danger)
+        }.frame(minHeight: 44).tint(Color.danger)
             .confirmationDialog("Forget this pairing?", isPresented: $confirm, titleVisibility: .visible) {
                 Button("Erase local pairing and drafts", role: .destructive) {
                     store.reset("Local pairing removed. Revoke this phone on desktop and check any unfinished work.")
@@ -271,7 +403,9 @@ struct SettingsView: View {
                 }
                 Heading("Device access")
                 Text("Manage paired devices on desktop. Revoking this phone clears saved drafts and pending requests. Work already sent may continue.")
-                Button("Revoke this phone", role: .destructive) { confirm = true }.frame(minHeight: 44)
+                Button(role: .destructive) { confirm = true } label: {
+                    Text("Revoke this phone").foregroundStyle(Color.danger)
+                }.frame(minHeight: 44).tint(Color.danger)
                     .disabled(store.offline || store.busy || !store.pending.isEmpty)
                     .confirmationDialog("Revoke access and erase local drafts?", isPresented: $confirm, titleVisibility: .visible) {
                         Button("Revoke this phone", role: .destructive) { Task { await store.revoke() } }

@@ -26,6 +26,54 @@ struct ProposalCapabilities: Decodable {
     }
 }
 
+struct PythonBuffer {
+    private(set) var text = ""
+    private(set) var fromFile = false
+    private(set) var rejectedImport = false
+
+    mutating func accept(_ bytes: Data) throws {
+        guard let literal = String(data: bytes, encoding: .utf8),
+              literal.utf8.elementsEqual(bytes), ManualInput.validText(literal) else {
+            importFailed(cancelled: false)
+            throw Failure.input
+        }
+        text = literal
+        fromFile = true
+        rejectedImport = false
+    }
+
+    mutating func importFailed(cancelled: Bool) {
+        if !cancelled {
+            self = Self()
+            rejectedImport = true
+        }
+    }
+
+    mutating func edit(_ value: String) {
+        text = value
+        fromFile = false
+        if ManualInput.validText(value) { rejectedImport = false }
+    }
+
+    var summary: String { (fromFile ? "Imported unchanged" : "Edited or pasted") + " · " + Self.describe(text) }
+
+    static func describe(_ text: String) -> String {
+        var cr = 0, lf = 0, pairs = 0
+        var previous: UInt8?
+        for byte in text.utf8 {
+            if byte == 13 { cr += 1 }
+            if byte == 10 {
+                if previous == 13 { pairs += 1; cr -= 1 } else { lf += 1 }
+            }
+            previous = byte
+        }
+        let tail = text.utf8.suffix(2)
+        let end = tail.elementsEqual([13, 10]) ? "ends in CRLF" : previous == 10 ? "ends in LF"
+            : previous == 13 ? "ends in CR" : "no final newline"
+        return "\(text.utf8.count) bytes · \(pairs) CRLF, \(lf) LF, \(cr) CR · \(end)"
+    }
+}
+
 struct ManualInput: Encodable {
     let intakeId: String
     let intakeRevision: Int
@@ -52,7 +100,7 @@ struct ManualInput: Encodable {
         text.utf8.count <= limit && text.hasText && text.unicodeScalars.allSatisfy { c in
             if [9, 10, 13, 32].contains(c.value) { return true }
             switch c.properties.generalCategory {
-            case .control, .format, .privateUse, .unassigned, .surrogate, .spaceSeparator, .lineSeparator, .paragraphSeparator:
+            case .control, .format, .privateUse, .unassigned, .surrogate, .lineSeparator, .paragraphSeparator:
                 return false
             default: return true
             }
@@ -92,6 +140,13 @@ struct ProposalManifest: Codable {
     let permissions, checks, limitations: [String]
 
     static let requiredChecks: Set<String> = ["source_syntax", "candidate_syntax", "identifiers"]
+    static func validCheckNames(_ names: [String]) -> Bool {
+        names.count <= 16 && Set(names.map(\.comparisonKey)).count == names.count && names.allSatisfy {
+            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                && $0.unicodeScalars.count <= 16_384 && ManualInput.validText($0, limit: 65_536)
+                && !$0.unicodeScalars.contains { [9, 10, 13].contains($0.value) }
+        }
+    }
 
     func validate(room: Room, deviceId: String) throws {
         guard version == "proposal/1", filename == "source.py", roomId == room.id, room.project,
@@ -100,7 +155,7 @@ struct ProposalManifest: Codable {
               Set(participants.map(\.id)).count == participants.count,
               ManualInput.validText(source), Data(source.utf8).fingerprint == sourceDigest,
               ManualInput.validText(releasedText, limit: 4096), ManualInput.validNames(requiredIdentifiers),
-              Set(checks) == Self.requiredChecks, checks.count == Self.requiredChecks.count,
+              Self.requiredChecks.isSubset(of: checks), Self.validCheckNames(checks),
               !pmAdditions.isEmpty, !limitations.isEmpty, !permissions.isEmpty, payer.hasText
         else { throw Failure.unsafePreview }
         switch mode {
@@ -148,12 +203,25 @@ struct ProposalList: Decodable { let proposals: [Proposal] }
 struct ProposalDecision: Decodable { let proposal: Proposal? }
 
 struct Proposal: Decodable, Identifiable {
+    // Local read identity. A removed proposal must be inspected again even if it returns at the same revision.
+    private(set) var observation = UUID()
+    private enum CodingKeys: String, CodingKey {
+        case proposalId, roomId, mode, state, stopState, status, providerState, billingState, createdAt, updatedAt
+        case revision, canStop, timeline, receiptId
+    }
     let proposalId, roomId, mode, state, stopState, status, providerState, billingState, createdAt, updatedAt: String
     let revision: Int
     let canStop: Bool
     let timeline: [Objective.Event]
     let receiptId: String?
     var id: String { proposalId }
+    mutating func continueObservation(from other: Proposal?) {
+        guard let other, id == other.id, roomId == other.roomId, mode == other.mode, createdAt == other.createdAt,
+              revision == other.revision, state == other.state, stopState == other.stopState, canStop == other.canStop,
+              receiptId == other.receiptId, providerState == other.providerState, billingState == other.billingState
+        else { return }
+        observation = other.observation
+    }
     var path: String { "/proposal/v1/proposals/\(id)" }
     var known: Bool {
         ["manual", "codex"].contains(mode) && revision > 0 &&
@@ -186,6 +254,10 @@ struct ProposalReceipt: Decodable {
     let providerState, billingState: String
     let applied: Bool
 
+    func hasAllObservations(for manifest: ProposalManifest) -> Bool {
+        Set(manifest.checks).union(ProposalManifest.requiredChecks).isSubset(of: checks.map(\.name))
+    }
+
     func validate(for item: Proposal, manifest: ProposalManifest) throws {
         guard item.known, !applied, item.receiptId == receiptId, item.id == proposalId,
               item.roomId == manifest.roomId, item.mode == mode, mode == manifest.mode,
@@ -193,24 +265,28 @@ struct ProposalReceipt: Decodable {
               providerState == item.providerState, billingState == item.billingState,
               try manifest.digest() == manifestDigest, sourceDigest == manifest.sourceDigest,
               Data(diff.utf8).fingerprint == diffDigest, !limitations.isEmpty,
-              Set(checks.map(\.name)).count == checks.count,
-              checks.allSatisfy({ ["pass", "fail", "inconclusive"].contains($0.result) && $0.evidence.hasText })
+              ProposalManifest.validCheckNames(checks.map(\.name)),
+              checks.allSatisfy({ $0.name.hasText && ["pass", "fail", "inconclusive"].contains($0.result) && $0.evidence.hasText })
         else { throw Failure.proof }
         if let candidate {
-            guard ManualInput.validText(candidate), !candidate.utf8.elementsEqual(manifest.source.utf8),
-                  Data(candidate.utf8).fingerprint == candidateDigest, !diff.isEmpty,
+            guard ManualInput.validText(candidate), Data(candidate.utf8).fingerprint == candidateDigest,
                   mode != "manual" || manifest.manualCandidate?.utf8.elementsEqual(candidate.utf8) == true
             else { throw Failure.proof }
         } else if !candidateDigest.isEmpty || !diff.isEmpty || state == "checked" { throw Failure.proof }
         if state == "checked" {
-            guard item.stopState == "active", !item.canStop, mode != "codex" || providerState == "completed",
-                  ProposalManifest.requiredChecks.isSubset(of: checks.map(\.name)),
+            guard let candidate, !candidate.utf8.elementsEqual(manifest.source.utf8), diff.hasText,
+                  item.stopState == "active", !item.canStop, mode != "codex" || providerState == "completed",
+                  hasAllObservations(for: manifest),
                   checks.allSatisfy({ $0.result == "pass" }) else { throw Failure.proof }
+        } else if !checks.isEmpty {
+            guard checks.contains(where: { $0.result != "pass" }) else { throw Failure.proof }
         }
     }
 }
 
 struct ProposalDetail {
+    let observation: UUID
     let manifest: ProposalManifest
     let receipt: ProposalReceipt?
+    let approvedHere: Bool
 }

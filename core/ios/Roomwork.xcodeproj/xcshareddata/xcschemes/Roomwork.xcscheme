@@ -13,7 +13,7 @@
       </BuildActionEntry>
     </BuildActionEntries>
   </BuildAction>
-  <TestAction buildConfiguration="Debug" shouldUseLaunchSchemeArgsEnv="YES" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB">
+  <TestAction buildConfiguration="Debug" shouldUseLaunchSchemeArgsEnv="NO" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB">
     <Testables>
       <TestableReference skipped="NO" parallelizable="NO">
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="BC89691B75249863E2B05E11" BuildableName="RoomworkTests.xctest" BlueprintName="RoomworkTests" ReferencedContainer="container:Roomwork.xcodeproj" />
@@ -22,6 +22,9 @@
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="454F1F8A78DCCA3D52172217" BuildableName="RoomworkUITests.xctest" BlueprintName="RoomworkUITests" ReferencedContainer="container:Roomwork.xcodeproj" />
       </TestableReference>
     </Testables>
+    <EnvironmentVariables>
+      <EnvironmentVariable key="ROOMWORK_OFFLINE_TEST" value="1" isEnabled="YES" />
+    </EnvironmentVariables>
   </TestAction>
   <LaunchAction buildConfiguration="Debug" launchStyle="0" useCustomWorkingDirectory="NO" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB">
     <BuildableProductRunnable runnableDebuggingMode="0">

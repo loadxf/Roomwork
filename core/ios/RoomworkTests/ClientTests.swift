@@ -34,7 +34,7 @@ final class Script: Transport {
     }
 }
 
-final class ClientTests: XCTestCase {
+extension XCTestCase {
     func fixture(_ name: String) throws -> Data {
         #if SWIFT_PACKAGE
         let bundle = Bundle.module
@@ -47,7 +47,9 @@ final class ClientTests: XCTestCase {
     func body(_ request: URLRequest) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
     }
+}
 
+final class ClientTests: XCTestCase {
     @MainActor func testUnavailableStarterDoesNotDisablePrivateCapture() async throws {
         let original = String(decoding: try fixture("snapshot"), as: UTF8.self)
         let unavailable = original.replacingOccurrences(of: "Local deterministic runner", with: "Local runner unavailable")
@@ -72,6 +74,22 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(request.url?.absoluteString, "https://studio.local:8766/local/v1/private/snapshot")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + id)
         XCTAssertNil(request.httpBody)
+    }
+
+    func testEndpointRequiresExactBracketedIPv6WithoutScopeOrDowngrade() throws {
+        for host in ["[::1]", "[2001:db8::1]", "[FD00:0:0:0:0:0:0:1]", "studio.local", "192.168.1.42"] {
+            let origin = "https://\(host):8766"
+            let endpoint = try Endpoint(origin)
+            let request = try endpoint.request("/pair", token: nil, mutation: nil)
+            XCTAssertEqual(request.url?.absoluteString, origin + "/local/v1/pair")
+        }
+        for host in ["[::::]", "[abcd]", "[1:2:3]", "[::1::2]", "[abcde::1]", "[::ffff:127.0.0.1]",
+                     "2001:db8::1", "[]", "[fe80::1%25en0]", "[fe80::1%en0]", "[::1]@other", "user@[::1]"] {
+            XCTAssertThrowsError(try Endpoint("https://\(host):8766"), host)
+        }
+        for origin in ["http://[::1]:8766", "https://[::1]:8765", "https://[::1]:8766/", "https://[::1]:8766?x"] {
+            XCTAssertThrowsError(try Endpoint(origin))
+        }
     }
 
     func testPairingIsOneUseAndRejectsAdmin() async throws {

@@ -13,6 +13,7 @@ extension Color {
     static let forest = Color(uiColor: rgb(0x102F2E))
     static let ivory = Color(uiColor: rgb(0xFAF8F0))
     static let mintInk = Color(uiColor: rgb(0x8DE0D4))
+    static let quietMint = Color(uiColor: rgb(0x91B2AB))
     static let orangeFlag = Color(uiColor: rgb(0xFDA758))
     static let page = themed(0xFAF8F0, 0x172523)
     static let ink = themed(0x102F2E, 0xFAF8F0)
@@ -93,11 +94,14 @@ struct Page<Content: View>: View {
 }
 
 struct Primary: ButtonStyle {
+    var onForest = false
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.headline).multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 12).padding(.vertical, 4)
-            .foregroundStyle(Color.page).background(enabled ? Color.action : Color.slate, in: RoundedRectangle(cornerRadius: 12))
+            .foregroundStyle(onForest ? Color.forest : Color.page)
+            .background(onForest ? (enabled ? Color.mintInk : Color.quietMint) : (enabled ? Color.action : Color.slate),
+                        in: RoundedRectangle(cornerRadius: 12))
             .opacity(configuration.isPressed ? 0.75 : 1)
     }
 }
@@ -135,6 +139,7 @@ struct Speaker: View {
 
 struct Composer: View {
     @Environment(Workspace.self) private var store
+    @Environment(\.dynamicTypeSize) private var size
     let key: String
     let prompt: String
     let action: String
@@ -147,14 +152,18 @@ struct Composer: View {
                 Text("Shorten this to 16,384 characters.").foregroundStyle(shared ? Color.danger : Color.orangeFlag)
             }
             TextField(prompt, text: draft, axis: .vertical)
-                .accessibilityLabel(Text(verbatim: prompt)).textFieldStyle(.roundedBorder)
-                .lineLimit(1...6).autocorrectionDisabled().textInputAutocapitalization(.sentences)
+                .accessibilityLabel(Text(verbatim: prompt)).textFieldStyle(.plain)
+                .foregroundStyle(Color.ink).tint(Color.action).padding(10)
+                .background(Color.page, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.slate))
+                .lineLimit(1...(size.isAccessibilitySize ? 2 : 6))
+                .autocorrectionDisabled().textInputAutocapitalization(.sentences)
                 .disabled(store.busy || store.local?.pending?.draft == key)
             Button {
                 let text = draft.wrappedValue
                 Task { await submit(text) }
             } label: { Label(action, systemImage: shared ? "door.left.hand.open" : "lock") }
-                .buttonStyle(Primary()).disabled(!store.writable || !draft.wrappedValue.sendableText)
+                .buttonStyle(Primary(onForest: !shared)).disabled(!store.writable || !draft.wrappedValue.sendableText)
         }.padding(12).background(shared ? Color.page : Color.forest)
     }
 }

@@ -12,7 +12,26 @@ struct PendingStop: Codable, Identifiable {
 struct PendingDecision: Codable {
     let intakeId: String
     let expiresAt: String
-    let command: Mutation
+}
+
+struct RejectedStop: Codable, Identifiable {
+    let id: String
+    let revision: Int
+}
+
+struct ApprovalBinding: Codable {
+    let digest, device, origin: String
+
+    init(_ digest: String, connection: Connection) {
+        self.digest = digest
+        device = connection.device.deviceId
+        origin = Data(connection.origin.utf8).fingerprint
+    }
+
+    func matches(_ digest: String, connection: Connection) -> Bool {
+        self.digest == digest && device == connection.device.deviceId
+            && origin == Data(connection.origin.utf8).fingerprint
+    }
 }
 
 struct LocalState: Codable {
@@ -21,6 +40,8 @@ struct LocalState: Codable {
     var pending: Mutation?
     var stops: [PendingStop] = []
     var decision: PendingDecision?
+    var rejectedStops: [RejectedStop]?
+    var bindings: [String: ApprovalBinding]?
 }
 
 protocol Vault {
@@ -33,12 +54,15 @@ protocol Vault {
 final class Workspace {
     private let transport: Transport
     private let vault: Vault
+    private let now: () -> Date
     private(set) var local: LocalState?
     private(set) var inbox: Inbox?
     private(set) var rooms: [String: Conversation] = [:]
     private(set) var proposals: [Proposal] = []
     private(set) var capabilities: ProposalCapabilities?
     private(set) var proposalIssue: String?
+    private(set) var capabilityIssue: String?
+    private(set) var reconciledCommand: String?
     private var proposalRead = UUID()
     private(set) var lastSync: Date?
     private(set) var offline = false
@@ -49,9 +73,11 @@ final class Workspace {
     private var generation = UUID()
     private var refreshSerial = 0
     private var sendingStops: Set<String> = []
+    private(set) var deniedRooms: Set<String> = []
     var notice: String?
 
-    init(vault: Vault, transport: Transport) {
+    init(vault: Vault, transport: Transport, now: @escaping () -> Date = Date.init) {
+        self.now = now
         self.vault = vault
         self.transport = transport
     }
@@ -65,9 +91,11 @@ final class Workspace {
         locked = true
         inbox = nil
         rooms = [:]
+        deniedRooms = []
         clearProposals()
         roomRequests = [:]
         lastIntake = nil
+        reconciledCommand = nil
         local = nil
         lastSync = nil
         notice = nil
@@ -82,9 +110,12 @@ final class Workspace {
         do {
             local = try vault.load()
             guard let device = local?.connection.device else { locked = false; return }
-            guard let expiry = device.expiresAt.instant, expiry > Date() else { reset(Failure.unauthorized.message); return }
+            guard let expiry = device.expiresAt.instant, expiry > now() else { reset(Failure.unauthorized.message); return }
             await refresh()
-        } catch { storageFailed() }
+        } catch {
+            storageFailed()
+            if error as? Failure == .orphanedCredential { notice = Failure.orphanedCredential.message }
+        }
     }
 
     private func storageFailed() {
@@ -141,11 +172,14 @@ final class Workspace {
         }
     }
 
-    private func fail(_ error: Error) {
+    private func fail(_ error: Error, rootRead: Bool = false) {
+        if cancelled(error) { return }
         let fault = error as? Failure ?? .unknown
         switch fault {
         case .unauthorized:
             reset("Access ended. A pending Stop may not have arrived. Check Work on desktop before pairing again.")
+        case .denied where !rootRead:
+            notice = fault.message
         case .incompatible, .insecure, .denied:
             locked = true
             clearProposals()
@@ -159,8 +193,32 @@ final class Workspace {
         }
     }
 
+    private func cancelled(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    private func retainWarmSession() -> Bool {
+        guard let expiry = local?.connection.device.expiresAt.instant, expiry > now() else {
+            reset(Failure.unauthorized.message)
+            return false
+        }
+        guard let lastSync, now().timeIntervalSince(lastSync) <= 120 else {
+            locked = true
+            clearProposals()
+            inbox = nil
+            rooms = [:]
+            return false
+        }
+        return !locked
+    }
+
     func refresh() async {
         guard let service, !refreshing else { return }
+        guard let expiry = service.connection.device.expiresAt.instant, expiry > now() else {
+            reset(Failure.unauthorized.message)
+            return
+        }
+        if !locked { _ = retainWarmSession() }
         let session = generation
         refreshSerial += 1
         let serial = refreshSerial
@@ -170,17 +228,22 @@ final class Workspace {
             let data: Inbox = try await service.get("/private/snapshot")
             guard session == generation, serial == refreshSerial else { return }
             try data.validate(device: service.connection.device)
-            guard let expiry = service.connection.device.expiresAt.instant, expiry > Date() else {
+            guard let expiry = service.connection.device.expiresAt.instant, expiry > now() else {
                 throw Failure.unauthorized
             }
             if var state = local, let decision = state.decision,
                data.intakes.contains(where: { $0.id == decision.intakeId && $0.route == "released" }) ||
-                (decision.expiresAt.instant ?? .distantFuture) <= Date() {
+                (decision.expiresAt.instant ?? .distantFuture) <= now() {
                 state.decision = nil
                 try persist(state)
             }
             rooms = rooms.filter { _, snapshot in data.rooms.contains(snapshot.room) }
-            lastSync = Date()
+            proposals.removeAll { item in !data.rooms.contains { $0.id == item.roomId && $0.project } }
+            if let command = local?.pending {
+                let needsRoom = data.rooms.contains { command.path == "/rooms/\($0.id)/notes" }
+                if !needsRoom && !busy { reconciledCommand = command.id }
+            } else { reconciledCommand = nil }
+            lastSync = now()
             inbox = data
             locked = false
             if offline || notice == Failure.incompatible.message || notice == Failure.denied.message { notice = nil }
@@ -188,13 +251,8 @@ final class Workspace {
             await deliverStops()
         } catch {
             guard session == generation, serial == refreshSerial else { return }
-            fail(error)
-            if let lastSync, Date().timeIntervalSince(lastSync) > 120 || (service.connection.device.expiresAt.instant ?? .distantPast) <= Date() {
-                locked = true
-                clearProposals()
-                inbox = nil
-                rooms = [:]
-            }
+            fail(error, rootRead: true)
+            if generation == session { _ = retainWarmSession() }
         }
     }
 
@@ -214,11 +272,26 @@ final class Workspace {
             let data: Conversation = try await service.get("/rooms/\(id)/snapshot")
             guard session == generation, roomRequests[id] == request, inbox?.rooms.contains(room) == true else { return }
             try data.validate(for: room)
+            deniedRooms.remove(id)
             rooms[id] = data
+            if let command = local?.pending, command.path == "/rooms/\(id)/notes", !busy {
+                reconciledCommand = command.id
+            }
         } catch {
-            guard session == generation, roomRequests[id] == request else { return }
-            rooms.removeValue(forKey: id)
+            guard session == generation, roomRequests[id] == request, !cancelled(error) else { return }
+            if let failure = error as? Failure, [.denied, .incompatible, .insecure, .unauthorized].contains(failure) {
+                rooms.removeValue(forKey: id)
+            }
+            if error as? Failure == .denied {
+                deniedRooms.insert(id)
+                notice = Failure.denied.message
+                if let command = local?.pending, command.path == "/rooms/\(id)/notes", !busy {
+                    reconciledCommand = command.id
+                }
+                return
+            }
             fail(error)
+            if generation == session { _ = retainWarmSession() }
         }
     }
 
@@ -236,6 +309,21 @@ final class Workspace {
         }
     }
 
+    func sharingIssue(_ room: Room) -> String? {
+        guard !deniedRooms.contains(room.id), inbox?.rooms.contains(room) == true else { return Failure.denied.message }
+        return room.personal || room.clearAudience ? nil : Room.audienceWarning
+    }
+
+    private func noteAllowed(_ path: String) -> Bool {
+        guard path.hasSuffix("/notes") else { return true }
+        guard let room = inbox?.rooms.first(where: { path == "/rooms/\($0.id)/notes" }) else {
+            notice = Failure.denied.message
+            return false
+        }
+        if let issue = sharingIssue(room) { notice = issue; return false }
+        return true
+    }
+
     // Persist one immutable command before transmission. Only Stop is sent again automatically.
     @discardableResult
     func commit(_ build: () throws -> Mutation) async -> Bool {
@@ -243,6 +331,7 @@ final class Workspace {
         do {
             let command = try build()
             guard !command.path.hasPrefix("/proposal/") else { throw Failure.input }
+            guard noteAllowed(command.path) else { return false }
             state.pending = command
             try persist(state)
             return await resumeCommand()
@@ -251,9 +340,28 @@ final class Workspace {
 
     var lastIntake: String?
 
+    func abandon(_ id: String) {
+        guard !locked, !busy, !offline, var state = local, state.pending?.id == id,
+              reconciledCommand == id else { return }
+        state.pending = nil
+        do {
+            try persist(state)
+            reconciledCommand = nil
+            notice = "Retry removed. The service may have received the original request. Check activity before resending."
+        } catch { fail(error) }
+    }
+
+    func acknowledgeStop(_ outcome: RejectedStop) {
+        guard !locked, !offline, var state = local else { return }
+        state.rejectedStops?.removeAll { $0.id == outcome.id && $0.revision == outcome.revision }
+        do { try persist(state) } catch { fail(error) }
+    }
+
     @discardableResult
     func resumeCommand() async -> Bool {
         guard let command = local?.pending, let service, inbox?.localOnly == true, !offline, !locked, !busy else { return false }
+        guard noteAllowed(command.path) else { return false }
+        reconciledCommand = nil
         busy = true
         let session = generation
         defer { if generation == session { busy = false } }
@@ -290,6 +398,10 @@ final class Workspace {
             if let fault = error as? Failure, [.stale, .policy, .runner, .denied].contains(fault), var current = local {
                 current.pending = nil
                 do { try persist(current) } catch { fail(error); return false }
+                if command.path == "/rooms", fault == .stale || fault == .policy {
+                    notice = "Project not created. Check for an existing project name and choose distinct specialist names without outer spaces."
+                    return false
+                }
             }
             fail(error)
             return false
@@ -297,6 +409,7 @@ final class Workspace {
     }
 
     func preview(_ intake: Intake, room: Room, selected: Set<Int>) async -> Preview? {
+        if let issue = sharingIssue(room) { notice = issue; return nil }
         guard writable, let service, local?.decision == nil, room.project, inbox?.rooms.contains(room) == true else { return nil }
         let session = generation
         busy = true
@@ -316,6 +429,7 @@ final class Workspace {
     }
 
     func decide(_ preview: Preview, intake: Intake, room: Room, selected: Set<Int>, approve: Bool) async -> Bool {
+        if approve, let issue = sharingIssue(room) { notice = issue; return false }
         guard writable, let service, let inbox, var state = local, state.decision == nil, inbox.rooms.contains(room),
               inbox.intakes.contains(where: { $0.id == intake.id && $0.revision == intake.revision && $0.open }),
               !approve || inbox.runnerAvailable else { return false }
@@ -327,8 +441,10 @@ final class Workspace {
             let verdict = Decision(verdict: approve ? "approve" : "deny", manifestDigest: preview.manifestDigest, nonce: preview.nonce)
             let path = "/private/intakes/\(intake.id)/previews/\(preview.grantId)/decision"
             let command = try Mutation(path, verdict)
-            state.decision = PendingDecision(intakeId: intake.id, expiresAt: preview.expiresAt, command: command)
-            try persist(state)
+            if approve {
+                state.decision = PendingDecision(intakeId: intake.id, expiresAt: preview.expiresAt)
+                try persist(state)
+            }
             let result: DecisionResult = try await service.post(command)
             guard generation == session else { return false }
             if approve {
@@ -351,18 +467,38 @@ final class Workspace {
                 do { try persist(current) } catch { fail(error); return false }
             }
             fail(error)
-            if offline { notice = "Decision uncertain. Check the request in Private PM after reconnecting. Don’t send it again." }
+            if offline { notice = approve ? "Decision uncertain. Check the request in Private PM after reconnecting. Don’t send it again." : "Decline delivery uncertain. Nothing was approved here. Refresh before a new review." }
             return false
         }
     }
 
+    func canStop(_ goal: Objective) -> Bool {
+        guard !locked, goal.stoppable, !deniedRooms.contains(goal.roomId), let inbox,
+              inbox.rooms.contains(where: { $0.project && $0.id == goal.roomId }) else { return false }
+        let summary = inbox.objectives.first { $0.id == goal.id && $0.roomId == goal.roomId }
+        var sources = [summary].compactMap { $0 }
+        if let room = rooms[goal.roomId] {
+            guard let entry = room.objectives.first(where: { $0.id == goal.id && $0.roomId == goal.roomId }) else {
+                return false
+            }
+            sources.append(entry)
+        }
+        guard sources.contains(where: { $0.revision == goal.revision && $0.attempt == goal.attempt }) else { return false }
+        return sources.allSatisfy {
+            ($0.revision < goal.revision && $0.attempt <= goal.attempt)
+                || ($0.revision == goal.revision && $0.attempt == goal.attempt && $0.stoppable)
+        }
+    }
+
     func stop(_ goal: Objective) async {
-        guard goal.stoppable, var state = local, !locked, !pending.contains(where: { $0.id == goal.id }) else { return }
+        guard goal.stoppable, var state = local, !locked, retainWarmSession(),
+              canStop(goal),
+              !pending.contains(where: { $0.id == goal.id }) else { return }
         do {
             let command = try Mutation(goal.path + "/stops", ["expected_revision": goal.revision])
             state.stops.append(PendingStop(goalId: goal.id, revision: goal.revision, command: command))
             try persist(state)
-            await deliverStops()
+            if !offline { await deliverStops() }
         } catch { fail(error) }
     }
 
@@ -397,10 +533,15 @@ final class Workspace {
                 if let roomId, session == generation, rooms[roomId] != nil { await loadRoom(roomId) }
             } catch {
                 guard generation == session else { return }
-                if error as? Failure == .stale, var state = local {
+                if let failure = error as? Failure, [.denied, .policy, .stale].contains(failure), var state = local {
+                    if entry.proposal && failure == .denied { removeProposal(entry.goalId) }
                     state.stops.removeAll { $0.command.id == entry.command.id }
+                    var outcomes = state.rejectedStops ?? []
+                    outcomes.removeAll { $0.id == entry.id }
+                    outcomes.append(RejectedStop(id: entry.id, revision: entry.revision))
+                    state.rejectedStops = outcomes
                     do { try persist(state) } catch { fail(error); return }
-                    notice = "Stop wasn’t accepted for this revision. Check the current attempt and stop it separately if needed."
+                    notice = "Stop not accepted for this revision. Work may continue. Refresh Work and check this attempt."
                 } else { fail(error) }
             }
         }
@@ -419,7 +560,7 @@ final class Workspace {
             reset("This phone’s access was revoked.")
         } catch {
             guard session == generation else { return }
-            fail(error)
+            if error as? Failure != .denied { fail(error) }
             if offline || error as? Failure == .denied {
                 notice = "Revocation unconfirmed. Check Devices on desktop. Local reset alone won’t revoke access."
             }
@@ -432,10 +573,16 @@ extension Objective {
 }
 
 extension Workspace {
+    private func removeProposal(_ id: String) {
+        proposalRead = UUID()
+        proposals.removeAll { $0.id == id }
+    }
+
     private func clearProposals() {
         proposalRead = UUID()
         proposals = []
         capabilities = nil
+        capabilityIssue = nil
         proposalIssue = nil
     }
 
@@ -444,7 +591,7 @@ extension Workspace {
     }
 
     func refreshProposals() async {
-        guard let service, !offline, !locked, let inbox else { return }
+        guard let service, !offline, !locked, inbox != nil else { return }
         let read = UUID()
         proposalRead = read
         let session = generation
@@ -452,24 +599,44 @@ extension Workspace {
             let caps: ProposalCapabilities = try await service.get("/proposal/v1/capabilities")
             guard session == generation, read == proposalRead, !locked else { return }
             guard caps.phoneProfile else { throw Failure.incompatible }
+            capabilities = caps
+            capabilityIssue = nil
+        } catch {
+            guard session == generation, !locked, !cancelled(error) else { return }
+            if let fault = error as? Failure, fault == .unauthorized || fault == .insecure {
+                fail(fault)
+                return
+            }
+            guard read == proposalRead else { return }
+            capabilities = nil
+            capabilityIssue = "New Python checks unavailable. Refresh or check the runner on desktop. Existing work is listed separately."
+        }
+        do {
             let result: ProposalList = try await service.get("/proposal/v1/proposals")
             guard session == generation, read == proposalRead, !locked else { return }
-            guard Set(result.proposals.map(\.id)).count == result.proposals.count,
+            guard let inbox, Set(result.proposals.map(\.id)).count == result.proposals.count,
                   result.proposals.allSatisfy({ item in inbox.rooms.contains { $0.id == item.roomId && $0.project } })
             else { throw Failure.incompatible }
-            capabilities = caps
-            proposals = result.proposals.sorted { $0.updatedAt > $1.updatedAt }
+            let previous = Dictionary(uniqueKeysWithValues: proposals.map { ($0.id, $0) })
+            var visible = result.proposals
+            for index in visible.indices {
+                let prior = previous[visible[index].id]
+                visible[index].continueObservation(from: prior)
+            }
+            proposals = visible.sorted { $0.updatedAt > $1.updatedAt }
             proposalIssue = nil
         } catch {
-            guard session == generation, read == proposalRead, !Task.isCancelled else { return }
+            guard session == generation, !cancelled(error) else { return }
             let failure = error as? Failure ?? .unknown
             if failure == .unauthorized || failure == .insecure { fail(failure); return }
+            guard read == proposalRead else { return }
             if failure == .denied || failure == .incompatible { clearProposals() }
             proposalIssue = "Python proposals unavailable. Refresh or check proposal/1 on desktop."
         }
     }
 
     func manualPreview(_ input: ManualInput, room: Room) async -> ProposalPreview? {
+        if let issue = sharingIssue(room) { notice = issue; return nil }
         guard canPrepare, let service, inbox?.rooms.contains(room) == true,
               let intake = inbox?.intakes.first(where: { $0.id == input.intakeId }) else { return nil }
         busy = true
@@ -488,10 +655,14 @@ extension Workspace {
         }
     }
 
-    private func proposalError(_ error: Error) {
+    private func proposalError(_ error: Error, item: Proposal? = nil) {
+        guard !cancelled(error) else { return }
         let fault = error as? Failure ?? .unknown
         switch fault {
-        case .incompatible, .denied:
+        case .denied:
+            if let item { removeProposal(item.id) }
+            notice = "This proposal or review is unavailable. Refresh Work or check device access on desktop."
+        case .incompatible:
             clearProposals()
             proposalIssue = "Proposal access changed. Refresh Work or check device access on desktop."
             notice = proposalIssue
@@ -500,6 +671,7 @@ extension Workspace {
     }
 
     func decideManual(_ packet: ProposalPreview, input: ManualInput, room: Room, approve: Bool) async -> Bool {
+        if approve, let issue = sharingIssue(room) { notice = issue; return false }
         guard writable, !approve || canPrepare, let service, var state = local, state.decision == nil,
               inbox?.rooms.contains(room) == true,
               let intake = inbox?.intakes.first(where: { $0.id == input.intakeId }) else {
@@ -514,13 +686,18 @@ extension Workspace {
             try packet.validate(input: input, room: room, deviceId: service.connection.device.deviceId)
             let verdict = Decision(verdict: approve ? "approve" : "deny", manifestDigest: packet.manifestDigest, nonce: packet.nonce)
             let command = try Mutation("/proposal/v1/previews/\(packet.grantId)/decision", verdict)
-            state.decision = PendingDecision(intakeId: intake.id, expiresAt: packet.expiresAt, command: command)
-            try persist(state)
+            if approve {
+                state.decision = PendingDecision(intakeId: intake.id, expiresAt: packet.expiresAt)
+                try persist(state)
+            }
             let result: ProposalDecision = try await service.post(command)
             guard session == generation, var current = local else { return false }
             if approve {
                 guard let item = result.proposal, item.roomId == room.id, item.mode == "manual",
-                      item.known else { throw Failure.incompatible }
+                      item.known, current.bindings?[item.id] == nil else { throw Failure.incompatible }
+                var bindings = current.bindings ?? [:]
+                bindings[item.id] = ApprovalBinding(packet.manifestDigest, connection: service.connection)
+                current.bindings = bindings
             } else if result.proposal != nil { throw Failure.incompatible }
             current.decision = nil
             try persist(current)
@@ -539,15 +716,14 @@ extension Workspace {
             }
             proposalError(error)
             if local?.decision != nil { notice = "Decision uncertain. Check Work after reconnecting. No automatic retry." }
+            else if !approve && offline { notice = "Decline delivery uncertain. Nothing was approved here. Refresh before a new review." }
             return false
         }
     }
 
     func current(_ item: Proposal) -> Bool {
         !locked && !offline && proposalIssue == nil && proposals.contains {
-            $0.id == item.id && $0.roomId == item.roomId && $0.mode == item.mode && $0.revision == item.revision
-                && $0.receiptId == item.receiptId && $0.state == item.state && $0.stopState == item.stopState
-                && $0.billingState == item.billingState && $0.providerState == item.providerState
+            $0.id == item.id && $0.observation == item.observation
         }
     }
 
@@ -559,7 +735,9 @@ extension Workspace {
             let manifest: ProposalManifest = try await service.get(item.path + "/manifest")
             guard session == generation, current(item) else { return nil }
             try manifest.validate(room: room, deviceId: service.connection.device.deviceId)
-            guard manifest.mode == item.mode else { throw Failure.proof }
+            let binding = local?.bindings?[item.id]
+            guard manifest.mode == item.mode,
+                  try binding?.matches(manifest.digest(), connection: service.connection) != false else { throw Failure.proof }
             var proof: ProposalReceipt?
             if let id = item.receiptId {
                 let record: ProposalReceipt = try await service.get(item.path + "/receipts/" + id)
@@ -567,17 +745,22 @@ extension Workspace {
                 try record.validate(for: item, manifest: manifest)
                 proof = record
             }
-            return ProposalDetail(manifest: manifest, receipt: proof)
+            return ProposalDetail(observation: item.observation, manifest: manifest, receipt: proof, approvedHere: binding != nil)
         } catch {
-            if session == generation && !Task.isCancelled { proposalError(error) }
+            if session == generation { proposalError(error, item: item) }
             return nil
         }
     }
 
     func exportPatch(_ item: Proposal, detail: ProposalDetail) async -> Data? {
-        guard current(item), item.state == "checked", let service, let receipt = detail.receipt else { return nil }
+        guard current(item), item.observation == detail.observation, item.state == "checked",
+              let service, let receipt = detail.receipt else { return nil }
         let session = generation
         do {
+            guard let room = inbox?.rooms.first(where: { $0.id == item.roomId }),
+                  local?.bindings?[item.id]?.matches(receipt.manifestDigest, connection: service.connection) != false
+            else { throw Failure.proof }
+            try detail.manifest.validate(room: room, deviceId: service.connection.device.deviceId)
             try receipt.validate(for: item, manifest: detail.manifest)
             let path = item.path + "/receipts/" + receipt.receiptId + "/patch"
             let request = try Endpoint(service.connection.origin).request(path, token: service.connection.device.token, mutation: nil)
@@ -586,14 +769,14 @@ extension Workspace {
                   bytes.fingerprint == receipt.diffDigest else { throw Failure.proof }
             return bytes
         } catch {
-            if session == generation { proposalError(error) }
+            if session == generation { proposalError(error, item: item) }
             return nil
         }
     }
 
     func stopProposal(_ item: Proposal) async {
-        guard item.stoppable, var state = local, !locked, !pending.contains(where: { $0.id == "proposal/" + item.id }),
-              proposals.contains(where: { $0.id == item.id && $0.revision == item.revision && $0.stoppable }) else { return }
+        guard item.stoppable, var state = local, !locked, retainWarmSession(), !pending.contains(where: { $0.id == "proposal/" + item.id }),
+              proposals.contains(where: { $0.id == item.id && $0.observation == item.observation && $0.stoppable }) else { return }
         do {
             let command = try Mutation(item.path + "/stops", ["expected_revision": item.revision])
             state.stops.append(PendingStop(goalId: item.id, revision: item.revision, command: command))

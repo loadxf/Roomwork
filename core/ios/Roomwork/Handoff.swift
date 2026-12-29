@@ -135,7 +135,7 @@ struct HandoffView: View {
                 selected = []
             } label: {
                 HStack {
-                    Image(systemName: destination == room.id ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: destination == room.id ? "checkmark.circle.fill" : "circle").accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: room.name).font(.headline)
                         if item.candidateRoomIds.contains(room.id) { Text("PM match").font(.subheadline) }
@@ -159,9 +159,12 @@ struct HandoffView: View {
         if !data.localOnly { WarningLine("Local configuration changed. Check the runner and provider on desktop.") }
         if selected.count > 32 { WarningLine("Choose up to 32 excerpts.") }
         Heading("Choose the work")
+        let issue = projects.first { $0.id == destination }.flatMap { store.sharingIssue($0) }
+        if let issue { WarningLine(issue) }
+        if let issue = store.capabilityIssue { WarningLine(issue) }
         if let destination, store.capabilities?.manualAvailable == true {
             NavigationLink("Add Python file and replacement", value: Route.manual(item.id, destination, selected))
-                .buttonStyle(Primary()).disabled(!store.canPrepare || !(1...32).contains(selected.count))
+                .buttonStyle(Primary()).disabled(issue != nil || !store.canPrepare || !(1...32).contains(selected.count))
         } else if destination == nil {
             Text("Choose a room and excerpts above to add a Python file or use the starter.")
         } else {
@@ -179,7 +182,7 @@ struct HandoffView: View {
                 if selected == selection && destination == room.id { preview = result }
             }
         }.buttonStyle(Primary()).disabled(!store.writable || !data.runnerAvailable || !data.localOnly
-                                        || destination == nil || !(1...32).contains(selected.count))
+                                        || issue != nil || destination == nil || !(1...32).contains(selected.count))
         if !data.runnerAvailable { WarningLine("Starter unavailable. Check the runner on desktop, then refresh.") }
     }
 
@@ -205,7 +208,9 @@ struct HandoffView: View {
         Text(verbatim: item.text)
         Button("Edit choice or excerpts") { preview = nil }.frame(minHeight: 44).disabled(store.busy)
         if !data.runnerAvailable { WarningLine("Runner unavailable. Check on desktop, then refresh.") }
-        if m.audienceEpoch != room.audienceEpoch || m.roomName != room.name || !data.localOnly {
+        if let issue = store.sharingIssue(room) {
+            WarningLine(issue)
+        } else if m.audienceEpoch != room.audienceEpoch || !m.roomName.utf8.elementsEqual(room.name.utf8) || !data.localOnly {
             WarningLine("The audience or service changed. Request a fresh preview.")
         } else if let expiry = packet.expiresAt.instant {
             TimelineView(.periodic(from: .now, by: 1)) { context in

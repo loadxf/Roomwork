@@ -6,6 +6,7 @@ struct ProposalRows: View {
     @Environment(Workspace.self) private var store
     var body: some View {
         let items = store.proposals.filter { roomId == nil || roomId == $0.roomId }
+        if let issue = store.capabilityIssue { WarningLine(issue) }
         if let issue = store.proposalIssue {
             WarningLine(issue)
             Button("Refresh Python proposals") { Task { await store.refreshProposals() } }.frame(minHeight: 44)
@@ -13,16 +14,19 @@ struct ProposalRows: View {
         if !items.isEmpty {
             Heading("Python proposals")
             ForEach(items) { item in
+                let project = store.inbox?.rooms.first { $0.id == item.roomId }
+                let mode = item.mode == "codex" ? "Codex · desktop grant" : item.mode == "manual" ? "Manual replacement" : "Unknown mode"
                 NavigationLink(value: Route.proposal(item.id)) {
                     VStack(alignment: .leading, spacing: 4) {
-                        let project = store.inbox?.rooms.first { $0.id == item.roomId }
                         Text(verbatim: project?.name ?? "Project").font(.headline)
-                        Text(verbatim: item.mode == "codex" ? "Codex · desktop grant" : item.mode == "manual" ? "Manual replacement" : "Unknown mode")
+                        Text(verbatim: mode)
                         Text(verbatim: item.label).foregroundStyle(Color.ink)
                         Text(verbatim: item.id).font(.caption.monospaced()).foregroundStyle(Color.slate)
                         if item.uncertain { WarningLine("Outcome or usage unresolved. Inspect status.") }
                     }.multilineTextAlignment(.leading).frame(minHeight: 44)
-                }
+                }.accessibilityLabel(Text(verbatim: "\(project?.name ?? "Project"), \(mode), \(item.label), \(item.id)"
+                    + (item.uncertain ? ", outcome or usage unresolved" : "")))
+                    .accessibilityIdentifier("proposal-" + item.id)
                 ProposalStop(item: item)
                 Divider()
             }
@@ -37,10 +41,9 @@ private struct ProposalStop: View {
         if store.pending.contains(where: { $0.proposal && $0.goalId == item.id }) {
             Label("Stop pending. Work may continue.", systemImage: "clock").foregroundStyle(Color.danger)
         } else if item.stoppable {
-            Button { Task { await store.stopProposal(item) } } label: {
-                Label(store.offline ? "Queue Stop" : "Stop", systemImage: "stop.fill")
-                    .font(.headline).frame(minHeight: 44).foregroundStyle(Color.danger)
-            }.accessibilityHint(Text(verbatim: "Stop proposal \(item.id), revision \(item.revision)"))
+            StopControl(target: "proposal \(item.id), revision \(item.revision)") {
+                Task { await store.stopProposal(item) }
+            }
         }
     }
 }
@@ -67,8 +70,7 @@ struct ProposalView: View {
     private var item: Proposal? { store.proposals.first { $0.id == id } }
     private var identity: String {
         guard let item, store.current(item) else { return "unavailable" }
-        return [id, String(item.revision), item.state, item.stopState, item.providerState, item.billingState,
-                item.receiptId ?? ""].joined(separator: "/")
+        return item.observation.uuidString
     }
 
     var body: some View {
@@ -83,7 +85,10 @@ struct ProposalView: View {
                     WarningLine("Check this attempt on desktop. A local Stop can’t settle provider activity or charges. Do not resubmit.")
                 }
                 Button("Check status") { Task { await store.refresh() } }.frame(minHeight: 44)
-                if let detail, store.current(item), item.receiptId == detail.receipt?.receiptId {
+                if let detail, store.current(item), detail.observation == item.observation,
+                   item.receiptId == detail.receipt?.receiptId {
+                    Text(detail.approvedHere ? "Matched the exact review approved on this phone."
+                         : "Service record. This phone has no saved approval digest for comparison.")
                     if let receipt = detail.receipt {
                         receiptContent(receipt, item: item, detail: detail)
                     }
@@ -131,17 +136,29 @@ struct ProposalView: View {
         Heading("Independent checks")
         Text(verbatim: "Receipt \(proof.receiptId)\nManifest \(proof.manifestDigest)").font(.caption.monospaced())
         Text(verbatim: proof.summary)
+        if proof.state == "failed" {
+            Text("Check failed").font(.headline).foregroundStyle(Color.danger).accessibilityAddTraits(.isHeader)
+            WarningLine("Check failed. This result cannot be exported.")
+            if !proof.hasAllObservations(for: detail.manifest) {
+                Text("Check evidence is incomplete. Missing checks have no result.")
+            }
+            if proof.diff.isEmpty { Text("No patch was returned.") }
+        }
         ForEach(proof.limitations.indices, id: \.self) { WarningLine(proof.limitations[$0]) }
         ForEach(proof.checks, id: \.name) { check in
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: "\(check.name) · \(check.result)").font(.headline)
+                    .foregroundStyle(check.result == "pass" ? Color.ink : Color.danger)
                 Text(verbatim: check.evidence)
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.wash, in: RoundedRectangle(cornerRadius: 12))
         }
         if let candidate = proof.candidate {
-            SourceBlock(title: "Changes to source.py", text: proof.diff, digest: proof.diffDigest, diff: true)
-            SourceBlock(title: "Candidate checked", text: candidate, digest: proof.candidateDigest)
+            if !proof.diff.isEmpty {
+                SourceBlock(title: "Changes to source.py", text: proof.diff, digest: proof.diffDigest, diff: true)
+            }
+            SourceBlock(title: proof.state == "checked" ? "Candidate checked" : "Candidate from failed check",
+                        text: candidate, digest: proof.candidateDigest)
         }
         if proof.state == "checked" {
             Text("Saving makes a separate sensitive copy. Choose a private local destination. No patch will be applied.")

@@ -10,7 +10,7 @@ final class ProposalTests: XCTestCase {
     private let request = "Increment total.\nNo push."
     private let diff = "-    return n\r\n+    return n + 1\n"
 
-    private func manifest(native: Bool = false) -> ProposalManifest {
+    private func manifest(native: Bool = false, extraChecks: [String] = []) -> ProposalManifest {
         ProposalManifest(version: "proposal/1", roomId: room.id, roomName: room.name, audienceEpoch: 1,
                          participants: [.init(deviceId: "dev_abc", name: "Synthetic phone")],
                          mode: native ? "codex" : "manual", filename: "source.py", source: source,
@@ -18,7 +18,7 @@ final class ProposalTests: XCTestCase {
                          releasedText: request, requiredIdentifiers: ["total"], pmAdditions: ["Check structure."],
                          provider: native ? "OpenAI Codex" : "None", model: native ? "gpt-6.3-astra" : nil,
                          effort: native ? "xhigh" : nil, payer: native ? "Owner subscription" : "No provider",
-                         permissions: ["Inspect text"], checks: ["source_syntax", "candidate_syntax", "identifiers"],
+                         permissions: ["Inspect text"], checks: ["source_syntax", "candidate_syntax", "identifiers"] + extraChecks,
                          limitations: ["Behavior untested."])
     }
 
@@ -64,8 +64,21 @@ final class ProposalTests: XCTestCase {
         XCTAssertThrowsError(try altered.validate(against: intake, room: room))
     }
 
-    private func goal() -> Proposal {
-        Proposal(proposalId: "pr_test", roomId: room.id, mode: "manual", state: "checked", stopState: "active",
+    func testUnicodeSpacesRoundTripWithoutChangingAByte() throws {
+        let text = "# A\u{00a0}B\u{3000}C\u{2009}D\r\n" + source
+        XCTAssertTrue(ManualInput.validText(text))
+        for separator in ["\u{2028}", "\u{2029}", "\u{0085}", "\u{001b}", "\u{200b}"] {
+            XCTAssertFalse(ManualInput.validText("# valid" + separator + "text"))
+        }
+        let body = try Mutation("/proposal/v1/previews", input(text)).body
+        let packet = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let decoded = try XCTUnwrap(packet["source"] as? String)
+        XCTAssertTrue(decoded.utf8.elementsEqual(text.utf8))
+        XCTAssertNotEqual(Data(decoded.utf8).fingerprint, Data(text.replacingOccurrences(of: "\u{00a0}", with: " ").utf8).fingerprint)
+    }
+
+    private func goal(_ state: String = "checked", mode: String = "manual") -> Proposal {
+        Proposal(proposalId: "pr_test", roomId: room.id, mode: mode, state: state, stopState: "active",
                  status: "Checked", providerState: "not_started", billingState: "not_applicable", createdAt: "",
                  updatedAt: "", revision: 1, canStop: false, timeline: [], receiptId: "rc_test")
     }
@@ -88,6 +101,68 @@ final class ProposalTests: XCTestCase {
         for bad in try [receipt(proposal: "pr_other"), receipt(omit: true), receipt(badDiff: true),
                         receipt(candidate: "pass"), receipt(result: "fail")] {
             XCTAssertThrowsError(try bad.validate(for: goal(), manifest: manifest()))
+        }
+    }
+
+    func testFailedEvidenceWithAndWithoutCandidateCannotBecomeChecked() throws {
+        func response(_ text: String?, _ packet: ProposalManifest, state: String = "failed",
+                      check: String = "fail", omitted: Bool = false) throws -> ProposalReceipt {
+            let entries = omitted ? [] : packet.checks.map {
+                ProposalReceipt.Check(name: $0, result: check, evidence: "Inspected.")
+            }
+            return try ProposalReceipt(receiptId: "rc_test", proposalId: "pr_test", mode: packet.mode, state: state,
+                summary: "Stopped at syntax", manifestDigest: packet.digest(), sourceDigest: packet.sourceDigest,
+                candidateDigest: text.map { Data($0.utf8).fingerprint } ?? "", candidate: text,
+                diff: "", diffDigest: Data().fingerprint, checks: entries, limitations: packet.limitations,
+                providerState: "not_started", billingState: "not_applicable", applied: false)
+        }
+        let manual = manifest(), native = manifest(native: true)
+        let failed = goal("failed")
+        try response(nil, manual).validate(for: failed, manifest: manual)
+        try response(nil, manual, omitted: true).validate(for: failed, manifest: manual)
+        try response(changed, manual).validate(for: failed, manifest: manual)
+        try response(source, native).validate(for: goal("failed", mode: "codex"), manifest: native)
+        try response("def bad(", native).validate(for: goal("failed", mode: "codex"), manifest: native)
+        XCTAssertThrowsError(try response("def bad(", manual).validate(for: failed, manifest: manual))
+        XCTAssertThrowsError(try response(changed, manual, check: "pass").validate(for: failed, manifest: manual))
+        XCTAssertThrowsError(try response(changed, manual, state: "checked", check: "pass")
+            .validate(for: goal(), manifest: manual))
+    }
+
+    func testContractOnlyPartialFailureReportsStayFailed() throws {
+        let packet = manifest()
+        func failure(_ entries: [(String, String)], for packet: ProposalManifest) throws -> ProposalReceipt {
+            try ProposalReceipt(receiptId: "rc_test", proposalId: "pr_test", mode: "manual", state: "failed",
+                summary: "Incomplete", manifestDigest: packet.digest(), sourceDigest: packet.sourceDigest,
+                candidateDigest: "", candidate: nil, diff: "", diffDigest: Data().fingerprint,
+                checks: entries.map { .init(name: $0.0, result: $0.1, evidence: "Stopped at syntax.") },
+                limitations: packet.limitations, providerState: "not_started", billingState: "not_applicable", applied: false)
+        }
+        let partial = [[("source_syntax", "fail")],
+                       [("source_syntax", "pass"), ("candidate_syntax", "fail")],
+                       [("source_syntax", "inconclusive")]]
+        for entries in partial {
+            let proof = try failure(entries, for: packet)
+            try proof.validate(for: goal("failed"), manifest: packet)
+            XCTAssertFalse(proof.hasAllObservations(for: packet))
+            XCTAssertThrowsError(try proof.validate(for: goal(), manifest: packet))
+        }
+        let replacesRequired = try failure([("source_syntax", "pass"), ("candidate_syntax", "fail"), ("extra", "pass")], for: packet)
+        try replacesRequired.validate(for: goal("failed"), manifest: packet)
+        XCTAssertFalse(replacesRequired.hasAllObservations(for: packet))
+        let expanded = manifest(extraChecks: ["approved_extra"])
+        let three = [("source_syntax", "pass"), ("candidate_syntax", "fail"), ("identifiers", "inconclusive")]
+        let absent = try failure(three + [("another", "pass")], for: expanded)
+        try absent.validate(for: goal("failed"), manifest: expanded)
+        XCTAssertFalse(absent.hasAllObservations(for: expanded))
+        let complete = try failure(three + [("approved_extra", "pass")], for: expanded)
+        try complete.validate(for: goal("failed"), manifest: expanded)
+        XCTAssertTrue(complete.hasAllObservations(for: expanded))
+        XCTAssertThrowsError(try complete.validate(for: goal(), manifest: expanded))
+        for entries in [[("source_syntax", "pass")], [("source_syntax", "fail"), ("source_syntax", "fail")],
+                        [("", "fail")], [(" ", "inconclusive")], [("source_syntax", "success")],
+                        [("source_syntax", "fail"), (" SOURCE_SYNTAX", "fail")]] {
+            XCTAssertThrowsError(try failure(entries, for: packet).validate(for: goal("failed"), manifest: packet))
         }
     }
 

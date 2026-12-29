@@ -8,6 +8,18 @@ struct Room: Codable, Identifiable, Equatable {
     var project: Bool { visibility == "solo" && template == "starter" }
     var personal: Bool { visibility == "personal" && template == "personal" }
     var readers: String { (["Owner", "PM"] + bots.map(\.name)).joined(separator: ", ") }
+    var clearAudience: Bool {
+        guard project, bots.count == 2, let coder = specialist("Coder"), let checker = specialist("Checker"),
+              coder.id.hasText, checker.id.hasText, coder.id != checker.id else { return false }
+        return NewRoom(name: name, coderName: coder.name, checkerName: checker.name).distinctSpecialists
+    }
+    static let audienceWarning = "This room has ambiguous specialist names. Choose a different room or create one with distinct names before sharing."
+
+    func specialist(_ actor: String) -> Bot? {
+        guard ["Coder", "Checker"].contains(actor) else { return nil }
+        let matches = bots.filter { $0.role == actor.lowercased() }
+        return matches.count == 1 ? matches.first : nil
+    }
 
     func activity(objectives: [Objective], proposals: [Proposal]) -> String {
         let latest = objectives.filter { $0.roomId == id }.max { $0.updatedAt < $1.updatedAt }
@@ -122,9 +134,12 @@ struct Preview: Codable {
 
     func validate(room: Room, spans: [Span], now: Date = Date()) throws {
         let m = manifest
+        let readers = ["Owner", "PM"] + room.bots.map(\.name)
         guard room.project, m.roomId == room.id, m.roomName.utf8.elementsEqual(room.name.utf8),
               m.audienceEpoch == room.audienceEpoch, m.template == room.template,
-              m.policyRevision > 0, !m.audience.isEmpty, !m.pmAdditions.isEmpty,
+              room.clearAudience,
+              m.audience.elementsEqual(readers, by: { $0.utf8.elementsEqual($1.utf8) }),
+              m.policyRevision > 0, !m.pmAdditions.isEmpty,
               m.runner == "Local deterministic runner", m.provider == "None · local only",
               !grantId.isEmpty, !nonce.isEmpty, manifestDigest.isDigest, !spans.isEmpty
         else { throw Failure.unsafePreview }
