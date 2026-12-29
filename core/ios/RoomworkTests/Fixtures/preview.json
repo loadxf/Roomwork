@@ -1,0 +1,26 @@
+{
+  "grant_id": "gr_abc",
+  "nonce": "nn_abc",
+  "manifest_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "manifest": {
+    "room_id": "room_web",
+    "room_name": "Atlas Web",
+    "audience_epoch": 1,
+    "audience": [
+      "Owner",
+      "PM",
+      "Coder",
+      "Checker"
+    ],
+    "provider": "None · local only",
+    "runner": "Local deterministic runner",
+    "template": "starter",
+    "released_text": "Preserve 00123 in Atlas CSV.\nNo import changes. No push.",
+    "pm_additions": [
+      "Propose an isolated patch only.",
+      "Check the exact candidate. No apply or push."
+    ],
+    "policy_revision": 1
+  }
+}

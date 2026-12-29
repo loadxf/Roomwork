@@ -1,0 +1,25 @@
+{
+  "receipt_id": "rc_abc",
+  "objective_id": "obj_csv",
+  "attempt": 1,
+  "state": "verified",
+  "summary": "CSV bytes verified.",
+  "limitations": [
+    "Spreadsheet behavior untested."
+  ],
+  "applied": false,
+  "base_digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+  "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "diff": "--- a/export.py\n+++ b/export.py\n@@ -1 +1 @@\n-int(identifier)\n+identifier",
+  "checks": [
+    {
+      "name": "CSV bytes",
+      "baseline": "fail",
+      "result": "pass",
+      "collected": 2,
+      "passed": 2,
+      "evidence": "Expected and observed 00123",
+      "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

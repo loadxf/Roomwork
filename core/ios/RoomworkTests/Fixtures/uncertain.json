@@ -1,0 +1,137 @@
+{
+  "version": "local/1",
+  "cursor": "cur_xyz",
+  "device_id": "dev_abc",
+  "admin": false,
+  "runner_available": true,
+  "runner_detail": "Local deterministic runner",
+  "provider": "None · local only",
+  "rooms": [
+    {
+      "room_id": "room_web",
+      "name": "Atlas Web",
+      "visibility": "solo",
+      "template": "starter",
+      "audience_epoch": 1,
+      "bots": [
+        {
+          "bot_id": "bot_coderweb",
+          "name": "Coder",
+          "role": "coder"
+        },
+        {
+          "bot_id": "bot_checkerweb",
+          "name": "Checker",
+          "role": "checker"
+        }
+      ]
+    },
+    {
+      "room_id": "room_ios",
+      "name": "Atlas iOS",
+      "visibility": "solo",
+      "template": "starter",
+      "audience_epoch": 1,
+      "bots": [
+        {
+          "bot_id": "bot_coderios",
+          "name": "Coder",
+          "role": "coder"
+        },
+        {
+          "bot_id": "bot_checkerios",
+          "name": "Checker",
+          "role": "checker"
+        }
+      ]
+    }
+  ],
+  "intakes": [
+    {
+      "intake_id": "in_csv",
+      "text": "Preserve 00123 in Atlas CSV.\nNo import changes. No push.\nprivate marker",
+      "intent": "request",
+      "revision": 1,
+      "created_at": "2027-01-01T00:00:00Z",
+      "route": "released",
+      "candidate_room_ids": [
+        "room_web",
+        "room_ios"
+      ],
+      "spans": [
+        {
+          "start_utf8": 0,
+          "end_utf8_exclusive": 28,
+          "quote": "Preserve 00123 in Atlas CSV."
+        },
+        {
+          "start_utf8": 29,
+          "end_utf8_exclusive": 56,
+          "quote": "No import changes. No push."
+        },
+        {
+          "start_utf8": 57,
+          "end_utf8_exclusive": 71,
+          "quote": "private marker"
+        }
+      ],
+      "objective_id": "obj_csv",
+      "room_id": "room_web"
+    },
+    {
+      "intake_id": "in_json",
+      "text": "Export 雪 as Unicode in JSON.\nNo push.",
+      "intent": "request",
+      "revision": 1,
+      "created_at": "2027-01-01T00:00:00Z",
+      "route": "ambiguous",
+      "candidate_room_ids": [
+        "room_web",
+        "room_ios"
+      ],
+      "spans": [
+        {
+          "start_utf8": 0,
+          "end_utf8_exclusive": 30,
+          "quote": "Export 雪 as Unicode in JSON."
+        },
+        {
+          "start_utf8": 31,
+          "end_utf8_exclusive": 39,
+          "quote": "No push."
+        }
+      ],
+      "objective_id": null,
+      "room_id": null
+    }
+  ],
+  "items": [],
+  "objectives": [
+    {
+      "objective_id": "obj_csv",
+      "room_id": "room_web",
+      "revision": 2,
+      "attempt": 1,
+      "state": "ready",
+      "stop_state": "unconfirmed",
+      "released_text": "Preserve 00123 in Atlas CSV.\nNo import changes. No push.",
+      "pm_additions": [
+        "Propose an isolated patch only.",
+        "Check the exact candidate. No apply or push."
+      ],
+      "status": "Stop requested.",
+      "created_at": "2027-01-01T00:00:00Z",
+      "updated_at": "2027-01-01T00:00:00Z",
+      "can_stop": false,
+      "can_retry": true,
+      "receipt_id": null,
+      "timeline": [
+        {
+          "actor": "PM",
+          "text": "Queued for Coder.",
+          "created_at": "2027-01-01T00:00:00Z"
+        }
+      ]
+    }
+  ]
+}

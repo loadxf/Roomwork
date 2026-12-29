@@ -1,0 +1,28 @@
+{
+  "objective": {
+    "objective_id": "obj_csv",
+    "room_id": "room_web",
+    "revision": 1,
+    "attempt": 1,
+    "state": "ready",
+    "stop_state": "active",
+    "released_text": "Preserve 00123 in Atlas CSV.\nNo import changes. No push.",
+    "pm_additions": [
+      "Propose an isolated patch only.",
+      "Check the exact candidate. No apply or push."
+    ],
+    "status": "Queued for Coder.",
+    "created_at": "2027-01-01T00:00:00Z",
+    "updated_at": "2027-01-01T00:00:00Z",
+    "can_stop": true,
+    "can_retry": false,
+    "receipt_id": null,
+    "timeline": [
+      {
+        "actor": "PM",
+        "text": "Queued for Coder.",
+        "created_at": "2027-01-01T00:00:00Z"
+      }
+    ]
+  }
+}

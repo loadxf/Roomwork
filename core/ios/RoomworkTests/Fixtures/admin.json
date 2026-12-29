@@ -1,0 +1,6 @@
+{
+  "device_id": "dev_abc",
+  "token": "synthetic",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "admin": true
+}
