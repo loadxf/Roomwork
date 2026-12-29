@@ -20,6 +20,9 @@ UNSIGNED = ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_ID
 LIMIT = 12 * 1024 * 1024
 BUILD_SECONDS = 930
 DIAGNOSTIC_SECONDS = 45
+INVENTORY_SECONDS = 120
+# Preserve the swiftc probe, boot, bootstatus and the existing minimum launch window.
+POST_INVENTORY_SECONDS = 30 + 30 + 270 + 150
 capture_end = None
 
 
@@ -80,9 +83,36 @@ def choose_phone(inventory):
     raise SystemExit("No available iPhone on an installed iOS 26.x runtime for the selected Xcode")
 
 
+def simulator_inventory(deadline):
+    remaining = max(0, int(deadline - time.time()))
+    limit = max(0, min(INVENTORY_SECONDS, remaining - POST_INVENTORY_SECONDS))
+    print(f"Simulator inventory start limit={limit}s build_remaining={remaining}s", flush=True)
+    started = time.monotonic()
+    status = "failed"
+    try:
+        require(limit > 0, "insufficient build time")
+        raw = capture("xcrun", "simctl", "list", "-j", timeout=limit)
+        selected = choose_phone(json.loads(raw))
+        require(deadline - time.time() >= POST_INVENTORY_SECONDS, "insufficient build time")
+        status = "ready"
+        return selected
+    except SystemExit as error:
+        # capture and choose_phone return only fixed diagnostics, categories and numbers.
+        raise SystemExit(f"Simulator inventory: {error}") from None
+    except OSError:
+        raise SystemExit("Simulator inventory: command unavailable") from None
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise SystemExit("Simulator inventory: malformed response") from None
+    finally:
+        elapsed = time.monotonic() - started
+        remaining = max(0, int(deadline - time.time()))
+        print(f"Simulator inventory {status} elapsed={elapsed:.1f}s build_remaining={remaining}s", flush=True)
+
+
 def prepare(work):
     work.mkdir()
-    (work / "deadline").write_text(str(time.time() + BUILD_SECONDS))
+    deadline = time.time() + BUILD_SECONDS
+    (work / "deadline").write_text(str(deadline))
     sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch("[a-f0-9]{40}", sha) and capture("git", "rev-parse", "HEAD") == sha, "Wrong revision")
     require(platform.machine() == "x86_64", "Unsigned simulator testing requires the standard Intel image")
@@ -91,7 +121,7 @@ def prepare(work):
     ios = capture("xcrun", "--sdk", "iphoneos", "--show-sdk-version")
     sim = capture("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
     require(ios == sim == "26.5", "Unexpected iOS SDK")
-    runtime, phone = choose_phone(json.loads(capture("xcrun", "simctl", "list", "-j")))
+    runtime, phone = simulator_inventory(deadline)
     info = {
         "commit": sha,
         "xcode": xcode,
@@ -110,6 +140,7 @@ def prepare(work):
         capture("xcrun", "simctl", "boot", phone["udid"])
     capture("xcrun", "simctl", "bootstatus", phone["udid"], "-b", timeout=270)
     print("iPhone boot confirmed")
+    print(f"Build time remaining after boot={max(0, int(deadline - time.time()))}s", flush=True)
 
 
 def classify(raw):
