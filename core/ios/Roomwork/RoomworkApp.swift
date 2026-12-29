@@ -91,49 +91,55 @@ struct PairView: View {
     var body: some View {
         NavigationStack {
             Page(title: "Roomwork", audience: "Private owner workspace") {
-                #if DEBUG && targetEnvironment(simulator)
-                if UnpairedFixture.enabled {
-                    Text("Offline pairing fixture").accessibilityIdentifier("fixture")
-                }
-                #endif
-                PMMark()
-                Text(confirmed ? "Pair this phone" : "Connect to your desktop")
-                    .font(.title.bold()).accessibilityAddTraits(.isHeader)
-                if let notice = store.notice { WarningLine(notice) }
-                if confirmed {
-                    Text(verbatim: origin).font(.body.monospaced()).accessibilityIdentifier("destination")
-                    Text("Confirm this address on your own desktop before entering its one-time phone code. Only use synthetic test data.")
-                    Text("This phone gets all your private and project messages. It can create projects, share excerpts, retry and stop local work. Only desktop can invite other devices.")
-                    SecureField("One-time phone code", text: $code)
-                        .textContentType(.oneTimeCode).autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation")
-                    Button("Pair this phone") {
-                        let challenge = code
-                        code = ""
-                        Task { await store.pair(origin: origin, code: challenge) }
-                    }.buttonStyle(Primary()).disabled(!code.hasText || store.busy)
-                    Button("Change address") { confirmed = false; code = ""; store.notice = nil }
-                        .disabled(store.busy).frame(minHeight: 44)
-                    if store.busy { ProgressView("Checking code…") }
-                } else {
-                    Text("Confirm the service’s HTTPS address on your computer. Both devices need access to the same service.")
-                    TextField("https://host.local:8766", text: $origin)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder).accessibilityIdentifier("origin")
-                        .accessibilityLabel("Service address")
-                    if invalid {
-                        WarningLine(Failure.origin.message).accessibilityElement(children: .combine)
-                            .accessibilityIdentifier("address-error")
-                    }
-                    Button("Review address") {
-                        do { _ = try Endpoint(origin); invalid = false; confirmed = true; store.notice = nil }
-                        catch { invalid = true }
-                    }.buttonStyle(Primary()).disabled(origin.isEmpty)
-                    Heading("What runs here")
-                    Text("PM coordinates starter tasks and Python proposals. This phone can check a manual replacement. Only a local desktop admin can approve one Codex attempt.")
-                }
+                pairingForm
             }
         }
+    }
+
+    private var pairingForm: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            #if DEBUG && targetEnvironment(simulator)
+            if UnpairedFixture.enabled {
+                Text("Offline pairing fixture").accessibilityIdentifier("fixture")
+            }
+            #endif
+            PMMark()
+            Text(confirmed ? "Pair this phone" : "Connect to your desktop")
+                .font(.title.bold()).accessibilityAddTraits(.isHeader)
+            if let notice = store.notice { WarningLine(notice) }
+            if confirmed {
+                Text(verbatim: origin).font(.body.monospaced()).accessibilityIdentifier("destination")
+                Text("Confirm this address on your own desktop before entering its one-time phone code. Only use synthetic test data.")
+                Text("This phone gets all your private and project messages. It can create projects, share excerpts, retry and stop local work. Only desktop can invite other devices.")
+                SecureField("One-time phone code", text: $code)
+                    .textContentType(.oneTimeCode).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation")
+                Button("Pair this phone") {
+                    let challenge = code
+                    code = ""
+                    Task { await store.pair(origin: origin, code: challenge) }
+                }.buttonStyle(Primary()).disabled(!code.hasText || store.busy)
+                Button("Change address") { confirmed = false; code = ""; store.notice = nil }
+                    .disabled(store.busy).frame(minHeight: 44)
+                if store.busy { ProgressView("Checking code…") }
+            } else {
+                Text("Confirm the service’s HTTPS address on your computer. Both devices need access to the same service.")
+                TextField("https://host.local:8766", text: $origin)
+                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("origin")
+                    .accessibilityLabel("Service address")
+                if invalid {
+                    WarningLine(Failure.origin.message).accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("address-error")
+                }
+                Button("Review address") {
+                    do { _ = try Endpoint(origin); invalid = false; confirmed = true; store.notice = nil }
+                    catch { invalid = true }
+                }.buttonStyle(Primary()).disabled(origin.isEmpty)
+                Heading("What runs here")
+                Text("PM coordinates starter tasks and Python proposals. This phone can check a manual replacement. Only a local desktop admin can approve one Codex attempt.")
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

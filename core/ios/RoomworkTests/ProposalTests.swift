@@ -91,6 +91,13 @@ final class ProposalTests: XCTestCase {
         }
     }
 
+    func testProjectListIncludesOnlyCurrentRoomProposals() {
+        XCTAssertEqual(room.activity(objectives: [], proposals: [goal()]), "Structure checked. Behavior untested.")
+        let other = Room(roomId: "room_ios", name: "Atlas iOS", visibility: "solo",
+                         template: "starter", audienceEpoch: 1, bots: [])
+        XCTAssertEqual(other.activity(objectives: [], proposals: [goal()]), "No work yet")
+    }
+
     func testProposalEndpointsAreSeparateAndNeverAcceptAPathFromAFile() throws {
         let endpoint = try Endpoint("https://studio.local:8766")
         let command = try Mutation("/proposal/v1/previews", input(source))

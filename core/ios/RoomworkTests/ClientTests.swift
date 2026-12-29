@@ -110,9 +110,9 @@ final class ClientTests: XCTestCase {
         let item = try XCTUnwrap(data.intakes.first)
         let room = try XCTUnwrap(data.rooms.first)
         let spans = try item.selection([0, item.spans[1].id])
-        let preview: Preview = try Service.decode(fixture("preview"))
+        let preview: Roomwork.Preview = try Service.decode(fixture("preview"))
         XCTAssertNoThrow(try preview.validate(room: room, spans: spans))
-        XCTAssertThrowsError(try preview.validate(room: room, spans: spans, now: .distantFuture))
+        XCTAssertThrowsError(try preview.validate(room: room, spans: spans, now: Date.distantFuture))
         XCTAssertThrowsError(try preview.validate(room: data.rooms[1], spans: spans))
         XCTAssertThrowsError(try preview.validate(room: room, spans: [spans[0]]))
         for (target, value) in [("audience_epoch", 2 as Any), ("provider", "external" as Any),
@@ -121,7 +121,7 @@ final class ClientTests: XCTestCase {
             var manifest = try XCTUnwrap(object["manifest"] as? [String: Any])
             manifest[target] = value
             object["manifest"] = manifest
-            let altered: Preview = try Service.decode(JSONSerialization.data(withJSONObject: object))
+            let altered: Roomwork.Preview = try Service.decode(JSONSerialization.data(withJSONObject: object))
             XCTAssertThrowsError(try altered.validate(room: room, spans: spans))
         }
     }

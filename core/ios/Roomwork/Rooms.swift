@@ -22,8 +22,8 @@ struct RoomsView: View {
                                 Image(systemName: "door.left.hand.open").accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(verbatim: room.name).font(.headline).foregroundStyle(Color.ink)
-                                    let latest = inbox.objectives.filter { $0.roomId == room.id }.max { $0.updatedAt < $1.updatedAt }
-                                    Text(verbatim: latest?.label ?? "No work yet").foregroundStyle(Color.slate).font(.subheadline)
+                                    Text(verbatim: room.activity(objectives: inbox.objectives, proposals: store.proposals))
+                                        .foregroundStyle(Color.slate).font(.subheadline)
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right").accessibilityHidden(true)

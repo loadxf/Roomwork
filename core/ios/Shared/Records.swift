@@ -8,6 +8,15 @@ struct Room: Codable, Identifiable, Equatable {
     var project: Bool { visibility == "solo" && template == "starter" }
     var personal: Bool { visibility == "personal" && template == "personal" }
     var readers: String { (["Owner", "PM"] + bots.map(\.name)).joined(separator: ", ") }
+
+    func activity(objectives: [Objective], proposals: [Proposal]) -> String {
+        let latest = objectives.filter { $0.roomId == id }.max { $0.updatedAt < $1.updatedAt }
+        if let proposal = proposals.filter({ $0.roomId == id }).max(by: { $0.updatedAt < $1.updatedAt }),
+           latest == nil || proposal.updatedAt >= (latest?.updatedAt ?? "") {
+            return proposal.label
+        }
+        return latest?.label ?? "No work yet"
+    }
 }
 
 struct Bot: Codable, Identifiable, Equatable {
