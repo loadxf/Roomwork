@@ -1,10 +1,11 @@
-"""Qualify one reviewed iOS revision on a disposable Apple silicon simulator."""
+"""Observe one offline startup on a disposable Apple silicon simulator."""
 
 import json
 import os
 import platform
 import plistlib
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -15,11 +16,9 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 from xml.parsers.expat import ExpatError
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEME = ["-project", "Roomwork.xcodeproj", "-scheme", "Roomwork"]
-UNSIGNED = ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY="]
 SIMULATOR = [
     "-sdk",
     "iphonesimulator",
@@ -32,9 +31,9 @@ SIMULATOR = [
     "PROVISIONING_PROFILE_SPECIFIER=",
 ]
 LIMIT = 12 * 1024 * 1024
-# Inside the 21-minute step reserve 45 seconds for diagnostics and 15 for startup and exit.
-BUILD_SECONDS = 1200
-DIAGNOSTIC_SECONDS = 45
+# Leave 55 seconds for observation and teardown plus 20 seconds of step overhead.
+BUILD_SECONDS = 705
+DIAGNOSTIC_SECONDS = 55
 INVENTORY_SECONDS = 120
 INSTALL_SECONDS = 180
 PAIRING_SECONDS = 63  # 60s polling, a final 2s stability check and rounding.
@@ -43,22 +42,114 @@ POST_INVENTORY_SECONDS = 30 + 30 + 180 + LAUNCH_SECONDS
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "484edbd60c9ed436aab6010b5d9bafe8a1683f5a"
-PARENT_MANIFEST = "a9ee1572b2cff6b7cc82a9ab37a74ac2b3ff4d0a0bca5c4cf35096ac0454c35e"
+PARENT = "755000585ff86c0e001ea1b966a3497c9e25bfe4"
+PARENT_MANIFEST = "a82e7040791811fe18e3ac86c1f01bfac474decbbc602f2e89b031bac540068c"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "d1022221adf045c102399636cf62e9dccc0fb395ad57aad245740cdbfae02324",
-    "core/ios/CI/apple.py": "0f4ec39e0bb1679d3557e85d99768393ca07c0904f21522e1a7464aff740168a",
+    ".github/workflows/roomwork-ios.yml": "b22d730b334240ca416ffaf23c7061f24c0948b41e4919707b8d8097fa6f9e30",
+    "core/ios/CI/apple.py": "53899e95f42b17575b0abb90398b75c55b64725178d10331e4996762023a7736",
 }
-SLOT_SHA256 = "0e178bbb12079bf93a92ff197571b712cf94897185c7b668ad871088d11a5ed4"
+SLOT_SHA256 = "e4b67ed90904fff69cb923a32218b51b3ec48f2359c5996000d8b5c604151664"
+
+
+TEXT_SIGNALS = {
+    "debug dylib": r"Roomwork\.debug\.dylib",
+    "loader": r"dyld|library not loaded|symbol not found|no LC_RPATH|missing framework",
+    "signature": r"code sign|codesign|signature invalid|invalid signature",
+    "unsigned": r"code object is not signed at all",
+    "sealed-resource": r"a sealed resource is missing or invalid",
+    "file-added": r"file added:",
+    "file-modified": r"file modified:",
+    "file-missing": r"file missing:",
+    "abort": r"SIGABRT|signal abrt|abort trap|signal 6\b",
+    "bootstrap": r"bootstrapping|early unexpected exit|failed to launch|not running",
+    "environment": r"No Observable object|environment object",
+    "assertion": r"XCTAssert|assertion fail",
+    "exception": r"uncaught exception|fatal error|EXC_BAD_ACCESS",
+    "permission": r"not permitted|denied|missing entitlement|permission",
+    "runtime": r"invalid device|runtime not found|unavailable device|CoreSimulator",
+    "architecture": r"wrong architecture|incompatible architecture|bad cpu type",
+    "installation": r"install failed|failed to install|bundle is invalid",
+    "plist": r"Info.plist|missing bundle identifier",
+    "timeout": r"timeout|timed out",
+}
+
+FAILURE_REASONS = {
+    "Wrong revision": "revision",
+    "Wrong parent": "parent",
+    "Unexpected inherited README": "readme",
+    "Unreviewed build inputs": "inputs",
+    "Build inputs changed": "inputs",
+    "Expected native Apple silicon": "architecture",
+    "Expected Xcode 26.6 build 17F113": "xcode",
+    "Unexpected iOS SDK": "sdk",
+    "Unexpected runner image": "runner",
+    "Unexpected simulator": "simulator",
+    "Unexpected Swift": "swift",
+    "Simulator inventory: command unavailable": "inventory-unavailable",
+    "Simulator inventory: malformed response": "inventory-malformed",
+    "Simulator inventory: insufficient build time": "inventory-budget",
+    "Simulator inventory: No available iPhone on an installed iOS 26.x runtime for the selected Xcode": "inventory-device",
+    "Insufficient time to confirm simulator readiness before launch": "boot-budget",
+    "Too little time for a bounded launch and failure diagnostics": "launch-budget",
+    "Insufficient time for a complete pairing observation": "pairing-budget",
+    "Diagnostic deadline reached. Teardown time reserved.": "deadline",
+    "Build deadline exceeded": "build-timeout",
+    "Offline pairing unconfirmed. Console did not stay alive or the marker was not stable": "pairing",
+    "Missing simulator data container": "container",
+    "Simulator setup exhausted the pairing reserve": "setup-budget",
+    "Simulator signature is not identity-free ad hoc": "signature",
+    "Missing Simulator resource seal": "signature",
+    "Inconsistent Debug host seal": "signature",
+    "Malformed Debug resource seal": "signature",
+    "Oversized Debug resource seal": "signature",
+    "Unexpected signature load command state": "signature",
+    "Linked product or unexpected provisioning material": "signature",
+    "Unexpected executable architecture": "architecture",
+    "Unexpected Mach-O platform": "architecture",
+    "Unreviewed hosted test inputs": "inputs",
+    "Simulator selection changed before boot confirmation": "selection",
+    "Conflicting or failed app observation": "observation",
+    "Simulator launch teardown could not be confirmed": "teardown",
+    "Simulator shutdown failed. Termination unconfirmed.": "shutdown",
+    "Invalid simulator selection": "selection",
+    "Outside the reviewed private push, runner or attempt": "slot",
+}
+OPERATIONS = {
+    "install",
+    "boot",
+    "bootstatus",
+    "get_app_container",
+    "terminate",
+    "shutdown",
+    "list",
+    "codesign",
+    "xcodebuild",
+    "swiftc",
+    "otool",
+    "lipo",
+    "git",
+    "--sdk",
+}
+
+
+class DiagnosticFailure(SystemExit):
+    """Private message for callers. Only independently checked fields cross the CLI boundary."""
+
+    def __init__(self, message, *, operation=None, status=None, categories=(), limit=None):
+        super().__init__(message)
+        self.operation = operation
+        self.status = status
+        self.categories = categories
+        self.limit = limit
 
 
 def require(test, message):
     if not test:
-        raise SystemExit(message)
+        raise DiagnosticFailure(message)
 
 
-class CommandTimeout(SystemExit):
+class CommandTimeout(DiagnosticFailure):
     """Keep the timeout distinct from a nonzero command exit without parsing stderr."""
 
 
@@ -78,11 +169,11 @@ def stage(name, limit=None):
         print(f"Phase {name} {status} elapsed={time.monotonic() - start:.1f}s{detail}", flush=True)
 
 
-class HostedAddition(SystemExit):
+class HostedAddition(DiagnosticFailure):
     """Only an exact, complete added-unit diagnostic can request a separate sealed-host check."""
 
-    def __init__(self, message, entries):
-        super().__init__(message)
+    def __init__(self, message, entries, **fields):
+        super().__init__(message, **fields)
         self.entries = entries
 
 
@@ -130,6 +221,7 @@ def capture(*args, timeout=30):
         timeout = min(timeout, int(capture_end - time.time()))
         require(timeout > 0, "Diagnostic deadline reached. Teardown time reserved.")
     label = args[1] if args[0] == "xcrun" else args[0]
+    operation = args[2] if label == "simctl" else label
     try:
         result = subprocess.run(
             ["/usr/bin/" + args[0], *args[1:]],
@@ -140,13 +232,16 @@ def capture(*args, timeout=30):
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        raise CommandTimeout(f"{label} timed out after {timeout}s") from None
+        raise CommandTimeout(f"{label} timed out after {timeout}s", operation=operation, limit=timeout) from None
     if result.returncode:
         kinds = classify((result.stderr or "")[-65536:] + (result.stdout or "")[-65536:])
         message = f"{label} exited {result.returncode}, categories {kinds}"
+        fields = {"operation": operation, "status": result.returncode, "categories": tuple(kinds)}
         if entries := hosted_additions(args, result):
-            raise HostedAddition(message, entries)
-        raise SystemExit(message)
+            raise HostedAddition(message, entries, **fields)
+        if args[:3] == ("xcrun", "simctl", "terminate") and valid_exit(result.returncode):
+            print(f"Termination client exit={result.returncode} text_categories={kinds}", flush=True)
+        raise DiagnosticFailure(message, **fields)
     if args[:2] == ("codesign", "--display"):
         return result.stderr.strip()
     return result.stdout.strip()
@@ -178,7 +273,7 @@ def choose_phone(inventory):
         if phones:
             phone = min(phones, key=lambda p: (p["name"] != "iPhone 17", p["name"], p["udid"]))
             return runtime["version"], phone
-    raise SystemExit("No available iPhone on an installed iOS 26.x runtime for the selected Xcode")
+    raise DiagnosticFailure("No available iPhone on an installed iOS 26.x runtime for the selected Xcode")
 
 
 def simulator_inventory(deadline):
@@ -194,13 +289,16 @@ def simulator_inventory(deadline):
         require(deadline - time.time() >= POST_INVENTORY_SECONDS, "insufficient build time")
         status = "ready"
         return selected
-    except SystemExit as error:
-        # capture and choose_phone return only fixed diagnostics, categories and numbers.
-        raise SystemExit(f"Simulator inventory: {error}") from None
+    except DiagnosticFailure as error:
+        error.code = f"Simulator inventory: {error}"
+        error.args = (error.code,)
+        raise
+    except SystemExit:
+        raise DiagnosticFailure("Simulator inventory: selection failed") from None
     except OSError:
-        raise SystemExit("Simulator inventory: command unavailable") from None
+        raise DiagnosticFailure("Simulator inventory: command unavailable") from None
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        raise SystemExit("Simulator inventory: malformed response") from None
+        raise DiagnosticFailure("Simulator inventory: malformed response") from None
     finally:
         elapsed = time.monotonic() - started
         remaining = max(0, int(deadline - time.time()))
@@ -231,21 +329,12 @@ def prepare(work):
     ios = capture("xcrun", "--sdk", "iphoneos", "--show-sdk-version")
     sim = capture("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
     require(ios == sim == "26.5", "Unexpected iOS SDK")
+    require(platform.mac_ver()[0].startswith("26."), "Unexpected runner image")
+    require(capture("xcrun", "swiftc", "--version").startswith("Apple Swift version 6.3.3 "), "Unexpected Swift")
     runtime, phone = simulator_inventory(deadline)
-    info = {
-        "commit": sha,
-        "xcode": xcode,
-        "iosSDK": ios,
-        "simulatorSDK": sim,
-        "runtime": runtime,
-        "phone": phone["name"],
-        "arch": platform.machine(),
-        "macOS": platform.mac_ver()[0],
-        "swift": capture("xcrun", "swiftc", "--version").splitlines()[0],
-    }
-    print(json.dumps(info), flush=True)
+    require(runtime == "26.5" and phone["name"] == "iPhone 17", "Unexpected simulator")
+    print("Verified ARM64 macOS 26 Xcode 26.6 Swift 6.3.3 SDK 26.5 iPhone 17 runtime 26.5", flush=True)
     print("Reviewed input digest verified before build", SLOT_SHA256, flush=True)
-    (work / "build.json").write_text(json.dumps(info))
     (work / "destination").write_text(phone["udid"])
     if phone["state"] != "Booted":
         capture("xcrun", "simctl", "boot", phone["udid"])
@@ -255,28 +344,7 @@ def prepare(work):
 
 
 def classify(raw):
-    signals = {
-        "debug dylib": r"Roomwork\.debug\.dylib",
-        "loader": r"dyld|library not loaded|symbol not found|no LC_RPATH|missing framework",
-        "signature": r"code sign|codesign|signature invalid|invalid signature",
-        "unsigned": r"code object is not signed at all",
-        "sealed-resource": r"a sealed resource is missing or invalid",
-        "file-added": r"file added:",
-        "file-modified": r"file modified:",
-        "file-missing": r"file missing:",
-        "abort": r"SIGABRT|signal abrt|abort trap|signal 6\b",
-        "bootstrap": r"bootstrapping|early unexpected exit|failed to launch|not running",
-        "environment": r"No Observable object|environment object",
-        "assertion": r"XCTAssert|assertion fail",
-        "exception": r"uncaught exception|fatal error|EXC_BAD_ACCESS",
-        "permission": r"not permitted|denied|missing entitlement|permission",
-        "runtime": r"invalid device|runtime not found|unavailable device|CoreSimulator",
-        "architecture": r"wrong architecture|incompatible architecture|bad cpu type",
-        "installation": r"install failed|failed to install|bundle is invalid",
-        "plist": r"Info.plist|missing bundle identifier",
-        "timeout": r"timeout|timed out",
-    }
-    return [tag for tag, pattern in signals.items() if re.search(pattern, raw, re.IGNORECASE)]
+    return [tag for tag, pattern in TEXT_SIGNALS.items() if re.search(pattern, raw, re.IGNORECASE)]
 
 
 def inspect_binary(binary, *, simulator=False, harness=False):
@@ -333,7 +401,7 @@ def verify_product(bundle, executable, *, simulator=True, harness=False, host_wo
     except HostedAddition as issue:
         if host_work is None or not simulator or harness or executable != "Roomwork":
             raise
-        print("Direct Debug host verification failed:", str(issue), flush=True)
+        print("Direct Debug host verification reported only hosted unit additions", flush=True)
         verify_host_view(host_work, bundle, issue.entries)
 
     lines = capture("codesign", "--display", "--verbose=4", str(bundle)).splitlines()
@@ -343,136 +411,6 @@ def verify_product(bundle, executable, *, simulator=True, harness=False, host_wo
         "Simulator signature is not identity-free ad hoc",
     )
     print("Verified ad hoc ARM64 Simulator product", "Xcode UI harness" if harness else executable, flush=True)
-
-
-def crash_summary(raw, start, end):
-    """Only matching reports may contribute fixed categories and image-relative offsets."""
-    try:
-        header, body = raw.split("\n", 1)
-        metadata, report = json.loads(header), json.loads(body)
-        if not isinstance(metadata, dict) or not isinstance(report, dict):
-            return None
-        bundle = "local.roomwork.Roomwork"
-        identities = []
-        if "bundleID" in metadata:
-            identities.append(metadata["bundleID"])
-        info = report.get("bundleInfo", {})
-        if not isinstance(info, dict):
-            return None
-        if "CFBundleIdentifier" in info:
-            identities.append(info["CFBundleIdentifier"])
-        stamp = report["captureTime"]
-        pattern = "%Y-%m-%d %H:%M:%S.%f %z" if "." in stamp else "%Y-%m-%d %H:%M:%S %z"
-        timestamp = datetime.strptime(stamp, pattern).timestamp()
-        overlap = "." not in stamp and timestamp < start < timestamp + 1
-        if not (
-            start <= end
-            and timestamp <= end
-            and (timestamp >= start or overlap)
-            and report["procName"] == "Roomwork"
-            and metadata.get("app_name", "Roomwork") == "Roomwork"
-            and identities
-            and all(identity == bundle for identity in identities)
-        ):
-            return None
-        signal = report.get("exception", {}).get("signal")
-        labels = classify(json.dumps([report.get(k) for k in ("exception", "termination", "asi")]))
-        frames = []
-        for thread in report.get("threads", []):
-            if thread.get("triggered") is not True:
-                continue
-            for frame in thread.get("frames", [])[:24]:
-                index, offset = frame.get("imageIndex"), frame.get("imageOffset")
-                if type(index) is not int or type(offset) is not int or not (0 <= offset < 2**32):
-                    continue
-                if not 0 <= index < len(report.get("usedImages", [])):
-                    continue
-                image = report["usedImages"][index].get("name")
-                if image in ("Roomwork", "SwiftUI", "UIKitCore", "libswiftCore.dylib", "dyld", "XCTestCore"):
-                    frames.append(f"{image}+{offset}")
-        return {
-            "timing": "same-second-overlap" if overlap else "in-window",
-            "signal": signal if signal in ("SIGABRT", "SIGSEGV", "SIGBUS", "SIGTRAP", "SIGILL") else "unknown",
-            "categories": labels,
-            "frames": frames[:5],
-        }
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
-        return None
-
-
-def report_crash(work, started):
-    # Access only this job's private simulator and its result bundle. Never crawl host profiles.
-    bundle = work / "tests.xcresult"
-    diagnostics = work / "diagnostics"
-    has_result = bundle.is_dir()
-    if has_result:
-        try:
-            capture(
-                "xcrun",
-                "xcresulttool",
-                "export",
-                "diagnostics",
-                "--path",
-                str(bundle),
-                "--output-path",
-                str(diagnostics),
-                timeout=15,
-            )
-        except SystemExit:
-            print("No exportable test diagnostics")
-    end = time.time()
-    possible = None
-    available = diagnostics.is_dir()
-    print(
-        f"Crash source={'job-diagnostics' if available else 'unavailable'} "
-        f"result_bundle={'present' if has_result else 'absent'}",
-        flush=True,
-    )
-    if available:
-        for path in diagnostics.rglob("Roomwork*.ips"):
-            if (
-                path.is_symlink()
-                or not path.resolve().is_relative_to(diagnostics.resolve())
-                or not path.is_file()
-                or path.stat().st_size > 4_194_304
-            ):
-                continue
-            summary = crash_summary(path.read_text(errors="replace"), started, end)
-            if summary and summary["timing"] == "same-second-overlap":
-                possible = summary
-            elif summary:
-                print("Current app crash", json.dumps(summary))
-                return
-    if possible:
-        print("Same-second report, attribution unconfirmed", json.dumps(possible))
-    destination = work / "destination"
-    if destination.is_file() and re.fullmatch(r"[A-Fa-f0-9-]{36}", destination.read_text()):
-        # The direct launch has no xcresult. Ask only this simulator about the app process.
-        interval = min(120, max(1, int(time.time() - started) + 1))
-        try:
-            output = capture(
-                "xcrun",
-                "simctl",
-                "spawn",
-                destination.read_text(),
-                "log",
-                "show",
-                "--style",
-                "compact",
-                "--last",
-                f"{interval}s",
-                "--predicate",
-                'process == "Roomwork"',
-                timeout=8,
-            )
-            if output:
-                sample = output[-65536:] if len(output) <= 65536 else output[-65536:].partition("\n")[2]
-                print("Simulator log categories", launch_signals(sample))
-            else:
-                print("Simulator log empty")
-        except SystemExit:
-            print("Simulator log unavailable")
-    print("No complete matching crash report. Cause unconfirmed.")
 
 
 def end_process(process):
@@ -488,11 +426,11 @@ def end_process(process):
 def secondary(label, operation):
     """Keep the original build or launch failure when a second operation also fails."""
     try:
-        operation()
-    except (OSError, ValueError, KeyError, TypeError, SystemExit, subprocess.TimeoutExpired) as error:
-        print(f"{label} failed ({type(error).__name__})", flush=True)
+        return operation() is not False
+    except (Exception, SystemExit) as error:
+        kind = "timeout" if isinstance(error, (CommandTimeout, subprocess.TimeoutExpired)) else "unconfirmed"
+        print(f"{label} failed ({kind})", flush=True)
         return False
-    return True
 
 
 def stable_launch(process, ready, timeout):
@@ -504,26 +442,6 @@ def stable_launch(process, ready, timeout):
             return process.poll() is None and ready()
         time.sleep(0.2)
     return False
-
-
-def failed_result(work):
-    bundle = work / "tests.xcresult"
-    if not bundle.exists():
-        print("No XCTest result bundle produced")
-        return
-    try:
-        raw = capture("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle), timeout=12)
-        summary = json.loads(raw)
-        require(isinstance(summary, dict), "Invalid result")
-    except (SystemExit, ValueError):
-        print("XCTest summary absent or incomplete")
-        return
-    counts = {
-        key: summary[key]
-        for key in ("totalTestCount", "passedTests", "failedTests", "skippedTests")
-        if type(summary.get(key)) is int
-    }
-    print("XCTest failure summary", json.dumps(counts), classify(raw))
 
 
 XCODE_TAIL_BYTES = 64 * 1024
@@ -549,23 +467,31 @@ WORK_LABELS = {
 }
 
 
-def log_tail(log):
-    # A writer may still own the file. Never follow its growth or interpret a cut first line.
-    with log.open("rb", buffering=0) as src:
-        size = src.seek(0, os.SEEK_END)
-        offset = src.seek(max(0, size - XCODE_TAIL_BYTES - 1))
-        data = src.read(min(size, XCODE_TAIL_BYTES + 1))
+def read_pipe(stream, timeout, tail, *, bounded=False):
+    # Keep one bounded tail even on a noisy tool. Never write raw output to disk.
+    end = time.monotonic() + timeout
+    while (remaining := end - time.monotonic()) > 0 and select.select([stream], [], [], remaining)[0]:
+        block = os.read(stream.fileno(), min(65536, 65537 - len(tail)) if bounded else 65536)
+        if not block:
+            return bytes(tail)
+        tail.extend(block)
+        if bounded and len(tail) > 65536:
+            raise ValueError("Process output limit")
+        del tail[:-65538]
+    raise CommandTimeout("Output deadline exceeded")
+
+
+def log_tail(data):
+    cut = len(data) > XCODE_TAIL_BYTES + 1
+    data = data[-(XCODE_TAIL_BYTES + 1) :]
     partial = "yes" if data and not data.endswith(b"\n") else "no"
-    if offset > 0:
+    if cut:
         return data.partition(b"\n")[2], "tail", partial
     return data, "full" if data else "empty", partial
 
 
-def last_work(log):
-    try:
-        data, sample, partial = log_tail(log)
-    except OSError:
-        return "sample=unavailable last_observed=none"
+def last_work(data):
+    data, sample, partial = log_tail(data)
     # Task headers indicate observed work, never completion or the reason for a stall.
     for line in reversed(data.split(b"\n")[:-1]):
         if label := PLANNING_HEADERS.get(line.removesuffix(b"\r")):
@@ -581,102 +507,61 @@ def last_work(log):
 
 
 def xcode(work, name, destination, *args):
-    require(name in {"device", "simulator-build", "simulator-tests", "simulator-release"}, "Unknown build phase")
-    # Phase-specific options must never select a different SDK, signer or device.
     require(
-        not any(
-            option.startswith(
-                (
-                    "CODE_SIGN",
-                    "DEVELOPMENT_TEAM",
-                    "PROVISIONING_",
-                    "OTHER_CODE_SIGN_FLAGS",
-                    "SDKROOT",
-                    "ARCHS",
-                    "-allowProvisioning",
-                    "-sdk",
-                    "-destination",
-                    "-xcconfig",
-                )
-            )
-            for option in args
-        ),
-        "Unexpected signing or destination override",
+        name == "simulator-build" and args == ("-configuration", "Debug", "build-for-testing"),
+        "Only simulator Debug build-for-testing allowed",
     )
-    if name == "device":
-        require(destination == "generic/platform=iOS", "Unexpected device destination")
-    elif name == "simulator-release":
-        require(destination == "generic/platform=iOS Simulator", "Unexpected Simulator Release destination")
-    else:
-        require(
-            re.fullmatch(r"platform=iOS Simulator,id=[A-Fa-f0-9-]{36}", destination), "Unexpected Simulator destination"
-        )
-    log = work / (name + ".log")
+    require(
+        re.fullmatch(r"platform=iOS Simulator,id=[A-Fa-f0-9-]{36}", destination), "Unexpected Simulator destination"
+    )
     deadline = float((work / "deadline").read_text())
     started = time.time()
     tick = time.monotonic()
     remaining = int(deadline - started)
     require(remaining > 0, "No build budget left before diagnostics")
     print(f"Xcode phase={name} build_remaining={remaining}s", flush=True)
-    with log.open("wb") as output:
-        command = [
-            "/usr/bin/xcodebuild",
-            *SCHEME,
-            "-destination",
-            destination,
-            "-derivedDataPath",
-            str(work / "DerivedData"),
-            *(UNSIGNED if name == "device" else SIMULATOR),
-            *args,
-        ]
-        run = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-
-        # Process creation consumes the same budget. A clock rollback cannot extend this wait.
-        def budget(now):
-            return max(0, min(int(deadline - time.time()), remaining - int(now - tick)))
-
-        limit = budget(time.monotonic())
-        try:
-            run.wait(timeout=limit)
-        except subprocess.TimeoutExpired:
+    command = [
+        "/usr/bin/xcodebuild",
+        *SCHEME,
+        "-destination",
+        destination,
+        "-derivedDataPath",
+        str(work / "DerivedData"),
+        *SIMULATOR,
+        *args,
+    ]
+    run = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    limit = max(0, min(int(deadline - time.time()), remaining - int(time.monotonic() - tick)))
+    tail = bytearray()
+    try:
+        raw = read_pipe(run.stdout, limit, tail)
+        run.wait(timeout=max(0, min(deadline - time.time(), remaining - (time.monotonic() - tick))))
+    except (CommandTimeout, subprocess.TimeoutExpired):
+        print(
+            f"{name} timed out wait_limit={limit}s elapsed={time.monotonic() - tick:.1f}s build_remaining={max(0, int(deadline - time.time()))}s",
+            flush=True,
+        )
+        if (work / "boot-pending").is_file():
+            print("boot=pending", flush=True)
+        print(last_work(bytes(tail)), flush=True)
+        raise CommandTimeout("Build deadline exceeded") from None
+    finally:
+        if run.poll() is None:
             stopped = time.monotonic()
-            left = budget(stopped)
-            print(f"{name} timed out. Diagnostic reserve retained.", flush=True)
-            reaped = secondary("Timed out build teardown", lambda: end_process(run))
-            teardown = time.monotonic() - stopped
+            reaped = secondary("Build teardown", lambda: end_process(run))
             print(
-                f"elapsed={stopped - tick:.1f}s build_remaining={left}s wait_limit={limit}s "
-                f"child={'reaped' if reaped else 'unconfirmed'} teardown={teardown:.1f}s",
+                "Build child="
+                + ("reaped" if reaped else "unconfirmed")
+                + f" teardown={time.monotonic() - stopped:.1f}s",
                 flush=True,
             )
-            if name == "simulator-build" and (work / "boot-pending").is_file():
-                print("boot=pending", flush=True)
-            print(last_work(log), flush=True)
-            if name == "simulator-tests":
-                secondary("XCTest diagnosis", lambda: failed_result(work))
-                secondary("Crash diagnosis", lambda: report_crash(work, started))
-            raise CommandTimeout("Build deadline exceeded") from None
-    raw = log_tail(log)[0].decode(errors="replace")
-    counts = re.findall(r"Executed \d+ tests?, with \d+ failures?", raw)
-    print("\n".join(dict.fromkeys(counts)))
+        run.stdout.close()
     if run.returncode:
-        files = {
-            f.name
-            for folder in ("Roomwork", "Shared", "RoomworkTests", "RoomworkUITests")
-            for f in (ROOT / folder).glob("*.swift")
-        }
-        locations = sorted(
-            {
-                line
-                for line in re.findall(r"\b[A-Za-z]+\.swift:\d+(?::\d+)?: error:", raw)
-                if line.partition(":")[0] in files
-            }
+        print(last_work(raw), flush=True)
+    if run.returncode:
+        raise DiagnosticFailure(
+            f"{name} xcodebuild failed with exit {run.returncode}", operation="xcodebuild", status=run.returncode
         )
-        print("Build or test diagnostics", classify(raw), locations[:20], flush=True)
-        if name == "simulator-tests":
-            secondary("XCTest diagnosis", lambda: failed_result(work))
-            secondary("Crash diagnosis", lambda: report_crash(work, started))
-    require(run.returncode == 0, f"{name} xcodebuild failed with exit {run.returncode}")
     print(f"{name} xcodebuild succeeded")
 
 
@@ -705,22 +590,13 @@ def app(work, sdk, configuration="Release"):
     return bundle
 
 
-def device(work):
-    info = json.loads((work / "build.json").read_text())
-    require("priorDeviceBuild" not in info and "unsignedDeviceExecutable" not in info, "Unexpected prior device record")
-    xcode(work, "device", "generic/platform=iOS", "-configuration", "Release", "build")
-    binary = app(work, "iphoneos") / "Roomwork"
-    info["unsignedDeviceExecutable"] = sha256(binary.read_bytes()).hexdigest()
-    (work / "build.json").write_text(json.dumps(info))
-
-
 def reviewed_slot():
     expected = {
         "GITHUB_REPOSITORY": "loadxf/Roomwork",
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "8",
+        "GITHUB_RUN_NUMBER": "9",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -875,7 +751,7 @@ def verify_host_view(work, bundle, reported):
     try:
         resources = plistlib.loads(seal.read_bytes())
     except (plistlib.InvalidFileException, ValueError, ExpatError):
-        raise SystemExit("Malformed Debug resource seal") from None
+        raise DiagnosticFailure("Malformed Debug resource seal") from None
     require(
         isinstance(resources, dict)
         and isinstance(resources.get("files2"), dict)
@@ -971,6 +847,7 @@ def launch_observation(process, marker, ready_checks, tick):
         f"wait={time.monotonic() - tick:.1f}s",
         flush=True,
     )
+    return code is None and snapshot == "ready"
 
 
 def launch_signals(text):
@@ -996,11 +873,520 @@ def launch_signals(text):
     return labels
 
 
+BUNDLE = "local.roomwork.Roomwork"
+UUID = r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+SIGNALS = {
+    4: "SIGILL",
+    5: "SIGTRAP",
+    6: "SIGABRT",
+    8: "SIGFPE",
+    9: "SIGKILL",
+    10: "SIGBUS",
+    11: "SIGSEGV",
+    13: "SIGPIPE",
+    15: "SIGTERM",
+}
+EXCEPTIONS = (
+    "NSInvalidArgumentException",
+    "NSInternalInconsistencyException",
+    "NSRangeException",
+    "NSUnknownKeyException",
+    "NSGenericException",
+    "NSMallocException",
+)
+
+
+def app_path(path, phone):
+    prefix = r"/Users/(?!\.{1,2}/)[^/\x00-\x1f]+/Library/Developer/CoreSimulator/Devices/"
+    return (
+        re.fullmatch(
+            prefix + re.escape(phone) + r"/data/Containers/Bundle/Application/" + UUID + r"/Roomwork\.app/Roomwork",
+            path,
+        )
+        is not None
+    )
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field")
+    return fields
+
+
+def canonical_uuid(value):
+    if type(value) is not str or not re.fullmatch(UUID + r"|[0-9a-fA-F]{32}", value):
+        return None
+    return value.replace("-", "").lower()
+
+
+def binary_uuid(loads):
+    commands = re.findall(r"(?m)^[ \t]*cmd[ \t]+LC_UUID[ \t]*$", loads)
+    field = re.search(
+        r"(?m)^[ \t]*cmd[ \t]+LC_UUID[ \t]*\n(?:[ \t]*cmdsize[ \t]+24[ \t]*\n)?[ \t]*uuid[ \t]+(\S+)[ \t]*$", loads
+    )
+    if field and len(commands) == len(re.findall(r"(?m)^[ \t]*uuid\b", loads)) == 1:
+        return canonical_uuid(field[1])
+    return None
+
+
+def incident(raw, phone, image, start, end, *, launch_by=None, paths=None, capture_by=None, alive_at=None):
+    """A new host report can outlive a process too brief to see in ps."""
+    try:
+        head, body = raw.decode("utf-8").split("\n", 1)
+        meta = json.loads(head, object_pairs_hook=unique_fields)
+        report = json.loads(body, object_pairs_hook=unique_fields)
+        pid = report["pid"]
+        path = report["procPath"]
+        image = canonical_uuid(image)
+        identity = canonical_uuid(report["incident"])
+        if not (
+            type(pid) is int
+            and 1 < pid <= 99999
+            and app_path(path, phone)
+            and (not paths or paths == {path})
+            and report["procName"] == "Roomwork"
+            and meta.get("app_name", "Roomwork") == "Roomwork"
+            and meta.get("name", "Roomwork") == "Roomwork"
+            and (meta.get("bundleID") == BUNDLE or report.get("bundleInfo", {}).get("CFBundleIdentifier") == BUNDLE)
+            and meta.get("bundleID", BUNDLE) == report.get("bundleInfo", {}).get("CFBundleIdentifier", BUNDLE) == BUNDLE
+            and image is not None
+            and canonical_uuid(meta.get("slice_uuid", image)) == image
+            and identity is not None
+            and canonical_uuid(meta.get("incident_id", identity)) == identity
+            and meta.get("bug_type", "309") == "309"
+            and report.get("isNonFatal", False) is False
+            and report.get("isSimulated", False) is False
+        ):
+            return None
+        fmt = "%Y-%m-%d %H:%M:%S.%f %z"
+        launched = datetime.strptime(report["procLaunch"], fmt).timestamp()
+        capture_time = datetime.strptime(report["captureTime"], fmt)
+        captured = capture_time.timestamp()
+        if not start <= launched <= captured <= end or (launch_by is not None and launched > launch_by):
+            return None
+        if capture_by is not None and captured > capture_by:
+            return None
+        if alive_at is not None and captured < alive_at:
+            return None
+        if "timestamp" in meta:
+            stamp = meta["timestamp"]
+            precision = fmt if "." in stamp else "%Y-%m-%d %H:%M:%S %z"
+            written = datetime.strptime(stamp, precision)
+            # Only whole seconds and literal .00 may track the truncated capture second.
+            coarse = stamp.split()[1].partition(".")[2] in ("", "00")
+            if not (
+                (coarse and written == capture_time.replace(microsecond=0)) or captured <= written.timestamp() <= end
+            ):
+                return None
+        images = report["usedImages"]
+        (app,) = [x for x in images if x.get("name") == "Roomwork"]
+        if canonical_uuid(app["uuid"]) != image or app.get("path", path) != path or app.get("arch", "arm64") != "arm64":
+            return None
+        exc = report.get("exception", {})
+        term = report.get("termination", {})
+        namespace = term.get("namespace")
+        signal = exc.get("signal")
+        if not exc and not term:
+            return None
+        if namespace == "SIGNAL":
+            if type(term["code"]) is not int or term["code"] not in SIGNALS:
+                return None
+            expected = SIGNALS[term["code"]]
+            if signal is not None and signal != expected:
+                return None
+            signal = expected
+        kind = exc.get("type")
+        frames = []
+        triggered = [t for t in report.get("threads", []) if t.get("triggered") is True]
+        if len(triggered) == 1:
+            for frame in triggered[0].get("frames", [])[:24]:
+                index, offset = frame.get("imageIndex"), frame.get("imageOffset")
+                if type(index) is not int or not 0 <= index < len(images):
+                    continue
+                label = images[index].get("name")
+                size = images[index].get("size")
+                if (
+                    label in ("Roomwork", "SwiftUI", "SwiftUICore", "UIKitCore", "libswiftCore.dylib", "dyld")
+                    and type(size) is int
+                    and type(offset) is int
+                    and 0 <= offset < size <= 2**32
+                ):
+                    frames.append(f"{label}+{offset}")
+        return {
+            "pid": pid,
+            "signal": signal if signal in SIGNALS.values() else "unknown",
+            "exception": kind
+            if kind
+            in ("EXC_CRASH", "EXC_BAD_ACCESS", "EXC_BREAKPOINT", "EXC_BAD_INSTRUCTION", "EXC_RESOURCE", "EXC_GUARD")
+            else "unknown",
+            "termination": namespace
+            if namespace
+            in ("SIGNAL", "DYLD", "CODESIGNING", "FRONTBOARD", "RUNNINGBOARD", "TCC", "LIBSYSTEM", "WATCHDOG")
+            else "unknown",
+            "frames": frames[:5],
+        }
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError, RecursionError):
+        return None
+
+
+def incident_files(phone):
+    library = Path.home() / "Library"
+    logs = library / "Developer/CoreSimulator/Devices" / phone / "data/Library/Logs"
+    paths = set()
+    available = False
+    for folder in (library / "Logs/DiagnosticReports", logs / "CrashReporter", logs / "DiagnosticReports"):
+        if folder.resolve() != folder:
+            raise ValueError("Redirected incident directory")
+        try:
+            folder.stat()
+        except FileNotFoundError:
+            continue
+        available = True
+        with os.scandir(folder) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 2048:
+                    raise ValueError("Incident inventory limit")
+                if entry.name.startswith("Roomwork-") and entry.name.endswith(".ips"):
+                    paths.add(folder / entry.name)
+    return paths if available else None
+
+
+def report_identity(info):
+    return info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns
+
+
+def read_report(path, start, end):
+    info = path.lstat()
+    if path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4194304:
+        raise ValueError("Unsafe report")
+    flags = os.O_BINARY if os.name == "nt" else os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, os.O_RDONLY | flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or report_identity(opened)[:3] != report_identity(info)[:3]
+            or opened.st_size > 4194304
+        ):
+            raise ValueError("Redirected report")
+        raw = stream.read(info.st_size + 1)
+        checked = os.fstat(stream.fileno())
+    final = path.lstat()
+    observed = end() if callable(end) else end
+    previous = info
+    for entry in (opened, checked, final):
+        if (
+            report_identity(entry)[:3] != report_identity(info)[:3]
+            or not previous.st_size <= entry.st_size <= 4194304
+            or not start <= previous.st_mtime <= entry.st_mtime <= observed
+        ):
+            raise ValueError("Changed report")
+        previous = entry
+    if not info.st_size <= len(raw) <= final.st_size:
+        raise ValueError("Inconsistent report length")
+    return raw, info, final, observed
+
+
+def incomplete_report(raw):
+    # Only append-only prefixes get another chance. Complete rejected documents stay rejected.
+    try:
+        head, separator, body = raw.decode("utf-8").partition("\n")
+        if not separator:
+            return True
+        json.loads(head)
+        json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    except (ValueError, RecursionError):
+        return False
+    return False
+
+
+def fresh_incidents(before, phone, image, start, end, *, history=None, **bounds):
+    if before is None or not image:
+        return "unavailable", []
+    history = {} if history is None else history
+    matches = []
+    pending = rejected = False
+    try:
+        current = incident_files(phone)
+        new = set() if current is None else current - before
+        if len(new) > 4 or not history.keys() <= new:
+            return "ambiguous", []
+        if current is None:
+            return "absent", []
+        for path in new:
+            raw, info, final, observed = read_report(path, start, end)
+            identity = report_identity(final)
+            digest = sha256(raw).digest()
+            previous = history.get(path)
+            if previous:
+                old, length, prefix, status = previous
+                if (
+                    old[:3] != identity[:3]
+                    or old[3] > info.st_size
+                    or old[4] > info.st_mtime_ns
+                    or len(raw) < length
+                    or sha256(raw[:length]).digest() != prefix
+                    or (status != "pending" and (old != identity or digest != prefix))
+                ):
+                    return "ambiguous", []
+                if status == "rejected":
+                    rejected = True
+                    continue
+            match = incident(raw, phone, image, start, observed, **bounds)
+            if match is None and not incomplete_report(raw):
+                status = "rejected"
+                rejected = True
+            elif match is None or report_identity(info) != identity:
+                status = "pending"
+                pending = True
+            else:
+                status = "matched"
+                matches.append(match)
+            if previous and previous[3] == "matched" and status != "matched":
+                return "ambiguous", []
+            history[path] = identity, len(raw), digest, status
+        if any(
+            report_identity(path.lstat()) != record[0] for path, record in history.items() if record[3] != "pending"
+        ):
+            return "ambiguous", []
+    except OSError:
+        return "unavailable", []
+    except ValueError:
+        return "unsafe", []
+    if len(matches) > 1:
+        return "multiple", []
+    if rejected:
+        return ("ambiguous" if matches else "rejected"), []
+    if pending:
+        return "pending", []
+    return ("matched" if matches else "no-match"), matches
+
+
+def process_output(command):
+    until = time.monotonic() + 1
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        data = read_pipe(child.stdout, until - time.monotonic(), bytearray(), bounded=True)
+        child.wait(timeout=max(0, until - time.monotonic()))
+        return child.returncode, data.decode("utf-8")
+    finally:
+        child.stdout.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=1)
+
+
+def process_sample(phone, stamp=None, *, paths=None):
+    # Only inspect arguments for one exact-name candidate. Never trust a PID from app stdout.
+    try:
+        code, raw = process_output(["/usr/bin/pgrep", "-x", "Roomwork"])
+        if code == 1 and not raw:
+            return "absent", None
+        if code or not re.fullmatch(r"[1-9][0-9]{0,4}\n", raw) or raw == "1\n" or stamp is None:
+            return "ambiguous", None
+        pid = raw.strip()
+        code, row = process_output(["/bin/ps", "-ww", "-p", pid, "-o", "pid=", "-o", "stat=", "-o", "command="])
+        if code == 1 and not row:
+            return "vanished", int(pid)
+        match = re.fullmatch(
+            r"[ \t]*"
+            + pid
+            + r"[ \t]+([RISUTZE][+<NAsLWXEVl-]*)[ \t]+(/Users/[^\r\n]+) -OfflinePairingFixture -VerifySimulatorLaunch "
+            + re.escape(stamp)
+            + r"\n",
+            row,
+        )
+        if code == 0 and match and app_path(match[2], phone):
+            if paths is not None:
+                paths.add(match[2])
+                if len(paths) > 1:
+                    return "ambiguous", None
+            status = (
+                "exiting"
+                if "E" in match[1] or match[1].startswith("Z")
+                else "stopped"
+                if match[1].startswith("T")
+                else "running"
+            )
+            return status, int(pid)
+        return "ambiguous", None
+    except (OSError, ValueError, CommandTimeout, subprocess.TimeoutExpired):
+        return "unavailable", None
+
+
+def baseline(phone):
+    state, _ = process_sample(phone)
+    try:
+        paths = incident_files(phone)
+        reports = "available" if paths is not None else "absent"
+        if paths is None:
+            paths = set()
+    except (OSError, ValueError):
+        paths = None
+        reports = "unavailable"
+    print(f"Before launch process={state} reports={reports}", flush=True)
+    return state, paths
+
+
+class ObservationWindow:
+    """Keep optional delivery waits outside the mandatory sample and teardown reserves."""
+
+    def __init__(self, started, tick):
+        now = time.monotonic()
+        self.stop = now + 23
+        self.previous = started
+        self.origin = started - tick if tick is not None else time.time() - now
+
+    def now(self, reserve=0):
+        wall = time.time()
+        tick = time.monotonic()
+        self.remaining = self.stop - tick
+        if capture_end is not None:
+            self.remaining = min(self.remaining, capture_end - wall - 25)
+        if not (self.previous <= wall and abs((wall - tick) - self.origin) < 0.25 and self.remaining > reserve):
+            raise CommandTimeout("Observation clock or deadline")
+        self.previous = wall
+        return wall
+
+    def pause(self, delay):
+        # Two up-to-four-second samples and two seconds for scan and consistency work.
+        self.now()
+        if self.remaining <= delay + 10:
+            return False
+        time.sleep(delay)
+        self.now()
+        return self.remaining > 9
+
+
+def conflicting_samples(samples):
+    gone = exiting = False
+    for index, (status, pid, *_) in enumerate(samples):
+        if (gone and pid is not None) or (exiting and status in ("running", "stopped")):
+            return True
+        if status == "exiting":
+            exiting = True
+        # Early absence can precede app startup. A vanished PID already constrains attribution.
+        if status == "vanished" or (index and status == "absent"):
+            gone = True
+    return False
+
+
+def observe_app(before, phone, image, stamp, started, stable, early, *, tick=None, paths=None):
+    # A name-only PID constrains attribution but is never an argument match.
+    window = ObservationWindow(started, tick)
+    samples = [early]
+    initial = state = "unsampled"
+    source, matches = "unavailable", []
+    history = {}
+    paths = set() if paths is None else paths
+
+    def sample():
+        began = window.now(5)
+        status, pid = process_sample(phone, stamp, paths=paths)
+        samples.append((status, pid, window.now(), began))
+        return status
+
+    def scan():
+        window.now()
+        result = fresh_incidents(
+            before[1],
+            phone,
+            image,
+            started,
+            window.now,
+            history=history,
+            paths=paths,
+            launch_by=early[2] if early[1] is not None else samples[1][2],
+            capture_by=next(
+                (s[2] for i, s in enumerate(samples) if s[0] in ("exiting", "vanished") or (i and s[0] == "absent")),
+                None,
+            ),
+            alive_at=max((s[-1] for s in samples[:2] if s[0] in ("running", "stopped")), default=None),
+        )
+        window.now()
+        return result
+
+    try:
+        if before[0] == "absent" and early[0] not in ("ambiguous", "unavailable"):
+            initial = state = sample()
+            if state not in ("ambiguous", "unavailable"):
+                source, matches = scan()
+                blocked = ("ambiguous", "multiple", "unsafe", "unavailable")
+                for delay in (2, 4, 6):
+                    if stable or source in blocked or not window.pause(delay):
+                        break
+                    source, matches = scan()
+                state = sample()
+                if state == "stopped" or (initial == "absent" and samples[-1][1] is not None):
+                    state = "ambiguous"
+                elif state in ("vanished", "exiting"):
+                    state = sample()
+                # Bind the decision to a fresh inventory and byte read after the final PID check.
+                if source not in blocked:
+                    previous = source
+                    source, matches = scan()
+                    if stable and previous != "no-match" and source == "no-match":
+                        source = "ambiguous"
+                window.now()
+        else:
+            state = "ambiguous"
+    except (CommandTimeout, OSError, ValueError):
+        state = source = "unavailable"
+        matches = []
+
+    seen = {s[1] for s in samples if s[1] is not None}
+    verified = any(s[0] in ("running", "stopped", "exiting") for s in samples)
+    if len(seen) > 1 or len(paths) > 1 or conflicting_samples(samples):
+        state = "ambiguous"
+    pid = next(iter(seen), None)
+    if verified and state not in ("ambiguous", "unavailable"):
+        print(f"Launch argument match pid={pid}", flush=True)
+    print(f"Pre-termination early={early[0]} initial={initial} final={state} reports={source}", flush=True)
+    if state == initial == "running" and source in ("no-match", "absent"):
+        print(f"App status=running pid={pid}", flush=True)
+        return source == "no-match"
+    if state == "absent" and source == "matched" and len(matches) == 1 and pid in (None, matches[0]["pid"]):
+        print("App status=incident", json.dumps(matches[0], sort_keys=True), flush=True)
+    else:
+        print("App status=unknown", flush=True)
+    return False
+
+
+def drain(stream, tail):
+    # Never block on the console during marker polling, including after a detached client.
+    for _ in range(16):
+        block = stream.read(65536)
+        if not block:
+            break
+        tail.extend(block)
+        del tail[:-65538]
+
+
 def launch_output(console, window):
-    data, sample, partial = log_tail(console)
+    data, sample, partial = log_tail(bytes(console))
+    text = data.decode(errors="replace")
+    messages = []
+    for record in text.split("\n")[:-1]:
+        line = record.removesuffix("\r")
+        if len(line) > 4096 or "\r" in line:
+            continue
+        match = re.fullmatch(
+            r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?"
+            r"(?: ?[+-][0-9]{4})? Roomwork\[[0-9]+:[0-9]+\] )?"
+            r"\*\*\* Terminating app due to uncaught exception '([A-Za-z_][A-Za-z_0-9]*)', reason: .+",
+            line,
+        )
+        if match:
+            messages.append(match[1] if match[1] in EXCEPTIONS else "other-objc")
+        if re.fullmatch(r"/?(?:[\w.-]+/)*[\w.-]+\.swift:[0-9]+: Fatal error: .+", line):
+            messages.append("swift-fatal")
     print(
-        f"Launch diagnostics {window} sample={sample} partial={partial}",
-        launch_signals(data.decode(errors="replace")),
+        f"Console text only {window} sample={sample} partial={partial}",
+        launch_signals(text),
+        "headers",
+        messages[:3],
         flush=True,
     )
 
@@ -1014,7 +1400,9 @@ def launch(work):
     with stage("simulator-debug"):
         xcode(work, "simulator-build", destination, "-configuration", "Debug", "build-for-testing")
         bundle = app(work, "iphonesimulator", "Debug")
-        verify_debug(bundle, capture("xcrun", "otool", "-L", str(bundle / "Roomwork")))
+        loads = capture("xcrun", "otool", "-l", str(bundle / "Roomwork"))
+        verify_debug(bundle, loads)
+        image = binary_uuid(loads)
     deadline = float((work / "deadline").read_text())
     remaining = int(deadline - time.time())
     pending = work / "boot-pending"
@@ -1038,8 +1426,7 @@ def launch(work):
     limit = setup_limit(INSTALL_SECONDS)
     with stage("install", limit):
         capture("xcrun", "simctl", "install", phone, str(bundle), timeout=limit)
-    identifier = "local.roomwork.Roomwork"
-    console = work / "fixture-console.log"
+    identifier = BUNDLE
     stamp = str(uuid4()).upper()
     limit = setup_limit(30)
     with stage("container-lookup", limit):
@@ -1057,289 +1444,72 @@ def launch(work):
         "-VerifySimulatorLaunch",
         stamp,
     ]
+    before = baseline(phone)
     started = time.time()
     require(deadline - started >= PAIRING_SECONDS, "Insufficient time for a complete pairing observation")
-    with console.open("xb") as output:
-        with stage("launch-console"):
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-        stable = False
-        ready_checks = 0
-        tick = time.monotonic()
+    stable = False
+    ready_checks = 0
+    tail = bytearray()
+    process = None
+    nonblocking = False
+    early = ("unsampled", None, None)
+    paths = set()
+    tick = time.monotonic()
 
-        def ready():
-            nonlocal ready_checks
-            if launch_marker(marker) != "ready":
-                return False
-            ready_checks += 1
-            return True
+    def sample_console():
+        drain(process.stdout, tail)
+        launch_output(tail, "before-termination")
 
-        try:
-            with stage("marker-stability", 62):
-                stable = stable_launch(process, ready, 60) and process.poll() is None
-                if not stable:
-                    error = CommandTimeout if not ready_checks and time.monotonic() - tick >= 60 else SystemExit
-                    raise error("Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
-        finally:
-            if not stable:
-                secondary("Launch observation", lambda: launch_observation(process, marker, ready_checks, tick))
-                secondary("Launch diagnosis", lambda: launch_output(console, "before-termination"))
-            terminated = secondary(
-                "App termination", lambda: capture("xcrun", "simctl", "terminate", phone, identifier, timeout=10)
-            )
-            closed = secondary("Console teardown", lambda: end_process(process))
-            if not stable or not terminated or not closed:
-                secondary("Launch diagnosis", lambda: launch_output(console, "through-teardown"))
-                secondary("Crash diagnosis", lambda: report_crash(work, started))
-        require(terminated and closed, "Simulator launch teardown could not be confirmed")
-    print("Offline pairing visible and stable. Simulator app terminated successfully.")
+    def ready():
+        nonlocal ready_checks, early
+        drain(process.stdout, tail)
+        if launch_marker(marker) != "ready":
+            if early[0] == "unsampled" and 0.4 <= time.monotonic() - tick < 5 and before[0] == "absent":
+                began = time.time()
+                early = (*process_sample(phone, stamp, paths=paths), time.time(), began)
+            return False
+        ready_checks += 1
+        return True
 
-
-def test(work):
-    destination = "platform=iOS Simulator,id=" + (work / "destination").read_text()
-    xcode(
-        work,
-        "simulator-tests",
-        destination,
-        "-configuration",
-        "Debug",
-        "-parallel-testing-enabled",
-        "NO",
-        "-only-testing:RoomworkTests",
-        "-only-testing:RoomworkUITests",
-        "-resultBundlePath",
-        str(work / "tests.xcresult"),
-        "test-without-building",
-    )
-    # Preserve suite evidence even if either Release build later exhausts the job.
-    checked_results(work)
-
-
-def required_tests():
-    suites = {}
-    all_names = set()
-    for name in ("RoomworkTests", "RoomworkUITests"):
-        methods = []
-        for path in sorted((ROOT / name).glob("*.swift")):
-            source = path.read_text(encoding="utf-8")
-            owners = re.findall(r"^final class (\w+): XCTestCase \{", source, re.MULTILINE)
-            require(owners == [path.stem], "Expected a single concrete XCTestCase per test source")
-            declarations = re.findall(r"\bfunc (test\w+)\s*\(", source)
-            cases = re.findall(r"\bfunc (test\w+)\(\)", source)
-            require(cases and declarations == cases, "Missing or malformed XCTest methods")
-            for method in cases:
-                require(method not in all_names, "Duplicate XCTest name across targets")
-                all_names.add(method)
-                methods.append(path.stem + "/" + method)
-        require(methods, "Empty test target")
-        suites[name] = sorted(methods)
-    return suites
-
-
-def verify_tests(summary, tree):
-    suites = required_tests()
-    expected = {test: target for target, methods in suites.items() for test in methods}
-    owners = {test.split("/")[0] for test in expected}
-    found = []
-    nodes = [(node, None, None) for node in tree["testNodes"]]
-    while nodes:
-        node, target, owner = nodes.pop()
-        name = node.get("name", "")
-        label = name.removesuffix(".xctest")
-        if name.endswith(".xctest"):
-            require(label in suites, "Unexpected XCTest bundle")
-        if label in suites:
-            target = label
-        if label.split(".")[-1] in owners:
-            owner = label.split(".")[-1]
-        nodes.extend((child, target, owner) for child in node.get("children", []))
-        if node["nodeType"] == "Test Case":
-            require(node.get("result") == "Passed", "Failed or skipped XCTest case")
-            method = node["name"].removesuffix("()")
-            parts = node.get("nodeIdentifier", method).removesuffix("()").split("/")
-            require(parts[-1] == method, "XCTest method does not match its identifier")
-            if len(parts) > 1:
-                key = parts[-2].split(".")[-1]
-                require(owner in (None, key), "XCTest class mismatch")
-                owner = key
-            identity = f"{owner}/{method}"
-            require(identity in expected and target in (None, expected[identity]), "Unexpected XCTest target or class")
-            found.append(identity)
-    require(
-        sorted(found) == sorted(expected),
-        f"Expected {len(expected)} XCTest methods, received {len(found)} matching nodes",
-    )
-    require(
-        summary["result"] == "Passed"
-        and summary["totalTestCount"] == summary["passedTests"] == len(expected)
-        and summary["failedTests"] == summary["skippedTests"] == summary.get("expectedFailures", 0) == 0,
-        "Unexpected failures, skips, or empty suite",
-    )
-    counts = {key: summary[key] for key in ("totalTestCount", "passedTests", "failedTests", "skippedTests")}
-    print(json.dumps({**counts, **{name: len(methods) for name, methods in suites.items()}}))
-    return {**counts, "passed": suites}
-
-
-PART_LABELS = {"Roomwork": "executable", "Info.plist": "Info.plist", "PkgInfo": "PkgInfo", "Assets.car": "Assets.car"}
-
-
-def part_label(name):
-    if name == "_CodeSignature/CodeResources":
-        return "resource-seal"
-    if name in PART_LABELS:
-        return PART_LABELS[name]
-    if re.fullmatch(r"AppIcon(20|29|40|57|60|72|76|83\.5)x\1(?:@[123]x)?(?:~(?:iphone|ipad))?\.png", name):
-        return "icon"
-    return "unknown"
-
-
-def bundle_name(name):
-    return part_label(name) != "unknown"
-
-
-def validate_part(name, data):
-    label = part_label(name)
-    require(label != "unknown", "Archive refused [unexpected-entry] unknown")
-    for category, markers in (
-        ("private-path", ("/Users/", "/home/", "/private/var/", "/var/folders/", "/Volumes/", "/__w/")),
-        ("signing-material", ("BEGIN PRIVATE KEY", "embedded.mobileprovision")),
-        ("debug-image", ("Roomwork.debug.dylib",)),
-    ):
-        for marker in markers:
-            require(
-                not any(marker.encode(enc) in data for enc in ("utf-8", "utf-16le", "utf-16be")),
-                f"Archive refused [{category}] {label}",
-            )
-    if label == "resource-seal":
-        seal = plistlib.loads(data)
-        require(
-            isinstance(seal, dict)
-            and set(seal) <= {"files", "files2", "rules", "rules2"}
-            and "files2" in seal
-            and all(
-                isinstance(seal.get(k, {}), dict)
-                and all(name in PART_LABELS or part_label(name) == "icon" for name in seal.get(k, {}))
-                for k in ("files", "files2")
-            ),
-            "Archive refused [signature-content] resource-seal",
-        )
-    if label == "icon":
-        require(data.startswith(b"\x89PNG\r\n\x1a\n"), "Archive refused [invalid-icon] icon")
-    if label == "executable":
-        require(b"__DWARF" not in data and b"__debug_info" not in data, "Archive refused [debug-section] executable")
-
-
-def package(bundle, destination, info):
-    label = "bundle"
     try:
-        require(not bundle.is_symlink() and bundle.resolve() == bundle, "Archive refused [linked] bundle")
-        parts = sorted(bundle.iterdir())
-        seal = bundle / "_CodeSignature"
-        if seal in parts:
-            require(
-                not seal.is_symlink() and seal.is_dir() and list(seal.iterdir()) == [seal / "CodeResources"],
-                "Archive refused [signature-layout] resource-seal",
+        with stage("launch-console"):
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
             )
-            parts[parts.index(seal)] = seal / "CodeResources"
-        size = 0
-        for file in parts:
-            name = file.relative_to(bundle).as_posix()
-            label = part_label(name)
-            require(bundle_name(name), "Archive refused [unexpected-entry] unknown")
-            require(not file.is_symlink(), f"Archive refused [linked] {label}")
-            require(file.is_file(), f"Archive refused [not-regular] {label}")
-            stat = file.stat()
-            require(stat.st_nlink == 1, f"Archive refused [hardlink] {label}")
-            size += stat.st_size
-        names = {file.relative_to(bundle).as_posix() for file in parts}
-        for name in ("Roomwork", "Info.plist", "Assets.car"):
-            require(name in names, f"Archive refused [missing-entry] {PART_LABELS[name]}")
-        require(size <= LIMIT, "Archive refused [app-size] bundle")
-        for file in parts:
-            name = file.relative_to(bundle).as_posix()
-            label = part_label(name)
-            validate_part(name, file.read_bytes())
-        require("_CodeSignature/CodeResources" in names, "Archive refused [missing-entry] resource-seal")
-        label = "archive"
-        write_archive(bundle, parts, destination, info)
-    except (OSError, BadZipFile, RuntimeError, ValueError, plistlib.InvalidFileException):
-        raise SystemExit(f"Archive refused [io] {label}") from None
-
-
-def write_archive(bundle, parts, destination, info):
-    destination.mkdir()
-    archive = destination / "Roomwork-simulator.zip"
-    with ZipFile(archive, "x", compression=ZIP_DEFLATED) as files:
-        for file in parts:
-            files.write(file, "Roomwork.app/" + file.relative_to(bundle).as_posix())
-    with ZipFile(archive) as files:
-        require(files.testzip() is None, "Archive refused [integrity] archive")
-    report = destination / "tests.json"
-    report.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    lines = [f"{sha256(file.read_bytes()).hexdigest()}  {file.name}" for file in (archive, report)]
-    sums = ("\n".join(lines) + "\n").encode()
-    require(
-        archive.stat().st_size + report.stat().st_size + len(sums) < LIMIT, "Archive refused [evidence-size] archive"
-    )
-    (destination / "SHA256SUMS").write_bytes(sums)
-    print("\n".join(lines))
-
-
-def checked_results(work):
-    def results(kind):
-        return json.loads(
-            capture("xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(work / "tests.xcresult"))
-        )
-
-    return verify_tests(results("summary"), results("tests"))
-
-
-def evidence(work):
-    info = json.loads((work / "build.json").read_text())
-    info.update(checked_results(work))
-    require("priorDeviceBuild" not in info and "unsignedDeviceExecutable" in info, "Fresh device evidence missing")
-    require(
-        info["unsignedDeviceExecutable"] == sha256((app(work, "iphoneos") / "Roomwork").read_bytes()).hexdigest(),
-        "Device executable changed",
-    )
-    xcode(
-        work,
-        "simulator-release",
-        "generic/platform=iOS Simulator",
-        "-configuration",
-        "Release",
-        "ONLY_ACTIVE_ARCH=YES",
-        "SWIFT_SERIALIZE_DEBUGGING_OPTIONS=NO",
-        "GCC_GENERATE_DEBUGGING_SYMBOLS=NO",
-        "DEBUG_INFORMATION_FORMAT=",
-        "DEPLOYMENT_POSTPROCESSING=YES",
-        "STRIP_INSTALLED_PRODUCT=YES",
-        "STRIP_STYLE=all",
-        "build",
-    )
-    bundle = app(work, "iphonesimulator")
-    require(bound_inputs(json.loads((work / "bound-inputs").read_text())), "Build inputs changed")
-    print("Reviewed input digest verified after build", SLOT_SHA256, flush=True)
-    info.update(
-        simulatorSigning="ad hoc only",
-        simulatorExecutable=sha256((bundle / "Roomwork").read_bytes()).hexdigest(),
-        normalizedInputsSHA256=SLOT_SHA256,
-    )
-    with stage("package"):
-        package(bundle, work / "evidence", info)
-
-
-def upload_digest(work):
-    require(bound_inputs(json.loads((work / "bound-inputs").read_text())), "Build inputs changed")
-    root = work / "evidence"
-    files = [root / name for name in ("Roomwork-simulator.zip", "tests.json", "SHA256SUMS")]
-    require(root.resolve() == root and set(root.iterdir()) == set(files), "Unexpected evidence layout")
-    for path in files:
-        require(path.resolve() == path and path.is_file() and path.stat().st_nlink == 1, "Invalid evidence file")
-    # Leave space under the 12 MiB cap for the three-entry, uncompressed artifact wrapper.
-    require(sum(p.stat().st_size for p in files) <= LIMIT - 4096, "Evidence exceeds upload budget")
-    sums = "".join(f"{sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files[:2]).encode()
-    require(files[2].read_bytes() == sums, "Evidence checksum mismatch")
-    return sha256(sums).hexdigest()
+            os.set_blocking(process.stdout.fileno(), False)
+            nonblocking = True
+        with stage("marker-stability", 62):
+            stable = stable_launch(process, ready, 60) and process.poll() is None
+            if not stable:
+                error = CommandTimeout if not ready_checks and time.monotonic() - tick >= 60 else DiagnosticFailure
+                raise error("Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
+    finally:
+        try:
+            if process is not None:
+                observed = secondary(
+                    "Launch observation", lambda: launch_observation(process, marker, ready_checks, tick)
+                )
+                if not stable and nonblocking:
+                    secondary("Console diagnosis", sample_console)
+                consistent = secondary(
+                    "App status=unknown",
+                    lambda: observe_app(before, phone, image, stamp, started, stable, early, tick=tick, paths=paths),
+                )
+                consistent = consistent and observed and process.poll() is None
+        finally:
+            try:
+                terminated = secondary(
+                    "App termination", lambda: capture("xcrun", "simctl", "terminate", phone, identifier, timeout=10)
+                )
+                if terminated:
+                    print("App termination request succeeded", flush=True)
+            finally:
+                if process is not None:
+                    closed = secondary("Console teardown", lambda: end_process(process))
+                    released = secondary("Console pipe close", process.stdout.close)
+    require(consistent, "Conflicting or failed app observation")
+    require(terminated and closed and released, "Simulator launch teardown could not be confirmed")
+    print("Offline pairing visible and stable. Simulator app terminated successfully.")
 
 
 def cleanup(work):
@@ -1382,45 +1552,55 @@ def main(phase, work):
     if phase == "cleanup":
         with stage("shutdown"):
             cleanup(work)
-        outcome = os.environ.get("ROOMWORK_QUALIFICATION")
-        require(outcome in {"success", "failure", "cancelled", "skipped"}, "Missing qualification status")
-        if outcome == "success":
-            with stage("upload-check"):
-                require((work / "destination").is_file(), "Missing shutdown target")
-                require(upload_digest(work) == os.environ.get("ROOMWORK_PACKAGE_SHA256"), "Upload receipt mismatch")
         return
-    require(phase == "qualify", "Only full qualification is enabled")
+    require(phase == "diagnose", "Only one diagnostic observation is enabled")
     capture_end = time.time() + BUILD_SECONDS + DIAGNOSTIC_SECONDS
     try:
         with stage("prepare"):
             prepare(work)  # Exclusive work directory prevents a second run in this job.
         with stage("launch"):
             launch(work)
-        with stage("xctest"):
-            test(work)
-        with stage("unsigned-device"):
-            device(work)
-        with stage("simulator-release"):
-            evidence(work)
-        with stage("qualification-receipt"):
-            digest = upload_digest(work)
-            require(time.time() <= capture_end - DIAGNOSTIC_SECONDS, "Qualification exceeded build budget")
-            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-                output.write(f"package_sha256={digest}\n")
+        print("Diagnostic only. No XCTest execution or owner qualification.", flush=True)
     finally:
         capture_end = None
 
 
-if __name__ == "__main__":
+def valid_exit(code):
+    return type(code) is int and -127 <= code <= 255 and code != 0
+
+
+def failure_outcome(error):
+    fallback = "Diagnostic command failed. See fixed phase outcomes."
+    if type(error) not in (DiagnosticFailure, HostedAddition, CommandTimeout):
+        return fallback
+    fields = vars(error)
+    op, code, tags, limit = (fields.get(key) for key in ("operation", "status", "categories", "limit"))
+    if op is None:
+        reason = FAILURE_REASONS.get(error.code) if type(error.code) is str else None
+        return f"Diagnostic failure reason={reason}" if reason else fallback
+    if type(op) is not str or op not in OPERATIONS:
+        return fallback
+    if type(error) is CommandTimeout:
+        if type(limit) is int and 1 <= limit <= BUILD_SECONDS:
+            return f"Diagnostic timeout operation={op} limit={limit}s"
+        return fallback
+    if (
+        valid_exit(code)
+        and type(tags) is tuple
+        and len(tags) <= len(TEXT_SIGNALS)
+        and all(type(t) is str and t in TEXT_SIGNALS for t in tags)
+    ):
+        return f"Diagnostic failure operation={op} exit={code} categories={','.join(tags) or 'none'}"
+    return fallback
+
+
+def cli():
     try:
-        require(len(sys.argv) == 2, "Expected one qualification command")
+        require(len(sys.argv) == 2, "Expected one diagnostic command")
         main(sys.argv[1], Path(os.environ["RUNNER_TEMP"]).resolve() / "roomwork")
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        plistlib.InvalidFileException,
-        subprocess.TimeoutExpired,
-    ) as error:
-        raise SystemExit(f"Apple check failed ({type(error).__name__}). No raw diagnostics exported.") from None
+    except (Exception, SystemExit) as error:
+        raise SystemExit(failure_outcome(error)) from None
+
+
+if __name__ == "__main__":
+    cli()

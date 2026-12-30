@@ -1,5 +1,5 @@
 name: Roomwork iOS
-run-name: Roomwork iOS qualification
+run-name: Roomwork iOS startup diagnostic only
 "on":
   push:
     branches: [ios/core-test]
@@ -15,11 +15,11 @@ jobs:
     if: >-
       github.repository == 'loadxf/Roomwork' && github.repository_id == '1516185299' &&
       github.event.repository.private && github.event_name == 'push' &&
-      github.ref == 'refs/heads/ios/core-test' && github.run_number == '8' && github.run_attempt == '1' &&
-      github.event.before == '484edbd60c9ed436aab6010b5d9bafe8a1683f5a' &&
+      github.ref == 'refs/heads/ios/core-test' && github.run_number == '9' && github.run_attempt == '1' &&
+      github.event.before == '755000585ff86c0e001ea1b966a3497c9e25bfe4' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: macos-26
-    timeout-minutes: 24
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: core/ios
@@ -32,30 +32,10 @@ jobs:
         timeout-minutes: 1
         with:
           persist-credentials: false
-      - name: Qualify offline pairing, 62 tests, unsigned device and Simulator Release
-        id: qualification
-        timeout-minutes: 21
-        run: python3 -I -B CI/apple.py qualify
-      - name: Shut down the disposable iPhone and recheck successful evidence
-        id: shutdown
+      - name: Observe offline pairing once (diagnostic only)
+        timeout-minutes: 13
+        run: python3 -I -B CI/apple.py diagnose
+      - name: Shut down the disposable iPhone
         if: always()
         timeout-minutes: 1
-        env:
-          ROOMWORK_QUALIFICATION: ${{ steps.qualification.outcome }}
-          ROOMWORK_PACKAGE_SHA256: ${{ steps.qualification.outputs.package_sha256 }}
         run: python3 -I -B CI/apple.py cleanup
-      - name: Retain verified private simulator evidence for one day
-        if: >-
-          success() && steps.qualification.outcome == 'success' && steps.shutdown.outcome == 'success' &&
-          steps.qualification.outputs.package_sha256 != ''
-        timeout-minutes: 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: roomwork-simulator-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/roomwork/evidence/Roomwork-simulator.zip
-            ${{ runner.temp }}/roomwork/evidence/tests.json
-            ${{ runner.temp }}/roomwork/evidence/SHA256SUMS
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
