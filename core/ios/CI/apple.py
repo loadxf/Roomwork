@@ -44,15 +44,15 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 31 product inputs as the parent.
-PARENT = "3d6180c6b66582b47959b99b53a3cfc0400d41b1"
-PARENT_MANIFEST = "60aee97eb70afb1fc653fb9aa96913fa4ca86e7cd20bcc834a760cab93ecc9a9"
+PARENT = "912977607e9ebe76a84b896a15426cd8764d06ce"
+PARENT_MANIFEST = "94e88a9739e9af8e6b5f4771778c7925c2a2a7b92398d587789f5c63739ae3b5"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "45312cb9d49aaacd3cd78dc24c758c35740f95dd60eccfbd00a72ec1577188eb",
-    "core/ios/CI/apple.py": "c6ff1d57151e538d0961bf97bcca4dcfa358189d9ba9a7e4c89a0d3a5386bbd1",
-    "core/ios/Roomwork/RoomworkApp.swift": "5100bce42ac743dbefce46450904a85a909d048433b772ee2fc1ed9655122452",
+    ".github/workflows/roomwork-ios.yml": "4a0c612a65c43dbc25debd1371a1008d9ebb907fe59bc972928b3245ff0faebe",
+    "core/ios/CI/apple.py": "0dbc3b3eb88341af469dafa85560d9c1c9dbbd27cb2521994d223764a92b7dee",
+    "core/ios/RoomworkUITests/PairingTests.swift": "d0456108efc823a5fad8a870ed27a3b94f90f2cdfd55a94a6ef3f677dd9d1e96",
 }
-SLOT_SHA256 = "3fa8d646027c7268a26b12d3256f34bfad33df4b247437f08d7e85c86ff927b4"
+SLOT_SHA256 = "12f9dca6220b5e6d538e04df81611b138533cf712287c98806654530cd254f76"
 
 
 TEXT_SIGNALS = {
@@ -626,7 +626,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "15",
+        "GITHUB_RUN_NUMBER": "16",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",

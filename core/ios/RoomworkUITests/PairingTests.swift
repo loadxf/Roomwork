@@ -27,28 +27,53 @@ final class PairingTests: XCTestCase {
         return app
     }
 
-    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication,
+                                   file: StaticString = #filePath, line: UInt = #line) {
         if element.exists && element.isHittable { return }
         let scroll = app.scrollViews.firstMatch
-        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5), file: file, line: line)
         let keyboard = app.keyboards.firstMatch
+
+        func valid(_ rect: CGRect) -> Bool {
+            !rect.isInfinite && rect.size.width > 0 && rect.size.height > 0 &&
+                rect.minX.isFinite && rect.minY.isFinite && rect.maxX.isFinite && rect.maxY.isFinite
+        }
+
         for swipes in 0...4 {
             let present = element.waitForExistence(timeout: 1)
-            var visible = scroll.frame.intersection(app.frame)
-            if keyboard.exists && keyboard.frame.intersects(visible) {
-                visible.size.height = max(0, keyboard.frame.minY - visible.minY)
+            let frame = scroll.frame
+            let window = app.frame
+            let keys = keyboard.exists ? keyboard.frame : nil
+            var visible = CGRect.zero
+            if valid(frame), valid(window), keys.map(valid) ?? true {
+                visible = scroll.frame.intersection(app.frame)
+                if let keys, keys.intersects(visible) {
+                    visible.size.height = max(0, keys.minY - visible.minY)
+                }
+                if !valid(visible) || !frame.contains(visible) || !window.contains(visible) ||
+                    visible.width < 44 || visible.height < 44 {
+                    visible = .zero
+                }
             }
+
+            @MainActor func point(_ fraction: CGFloat) -> XCUICoordinate {
+                // XCTest offsets are relative to the entire scroll view, including its obscured area.
+                let x = (visible.midX - frame.minX) / frame.width
+                let y = (visible.minY + fraction * visible.height - frame.minY) / frame.height
+                return scroll.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+            }
+
             switch RevealStep.next(frame: present ? element.frame : nil, viewport: visible,
                                    hittable: present && element.isHittable, swipes: swipes) {
             case .ready: return
-            case .up: scroll.swipeUp()
-            case .down: scroll.swipeDown()
+            case .up: point(0.72).press(forDuration: 0.05, thenDragTo: point(0.27))
+            case .down: point(0.27).press(forDuration: 0.05, thenDragTo: point(0.72))
             case .exhausted:
-                XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 2))
+                XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 2), file: file, line: line)
                 return
             }
         }
-        XCTFail("Unable to reveal the requested control")
+        XCTFail("Unable to reveal the requested control", file: file, line: line)
     }
 
     @MainActor func testRejectsCleartextBeforeCollectingAnInvitation() {
