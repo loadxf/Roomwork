@@ -44,14 +44,14 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "b8578e6c952b014493ec2d4a6c4c7b4197818c40"
-PARENT_MANIFEST = "2293da854b48b110c45713cf5552a2f821caac58df3801ce0a475f634f4eb3b2"
+PARENT = "1e43da8747acea24929b47843c401787f3018333"
+PARENT_MANIFEST = "72d883660c850136e4a220b5beace099a072a6f382c03722c5fe7a36d4eb8761"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "787939c3d094ec68edb9666ce43d3cb1d60fdb54f4b9f209af3e4be3257d2301",
-    "core/ios/CI/apple.py": "9b85b52d7eaa33332aad760eaec8a1101e743252bfae58eb1cbb95d74f1617aa",
+    ".github/workflows/roomwork-ios.yml": "93e5f0897880f69ca328065e0ce2447c18cef6fda2ebe271125bf0814ac5480f",
+    "core/ios/CI/apple.py": "a9cd40134c72907af30b6944fd9e1af0b4332a842b568541f2ba31ecd8fbb7e9",
 }
-SLOT_SHA256 = "0345bc4c30d8b48605bfab2fc5db4a35c7f23b05d7325859f3356194ae883b10"
+SLOT_SHA256 = "e423028485bbe768d9359972407669d616c2676e7c8f4965c79efe2de71e1b5e"
 
 
 TEXT_SIGNALS = {
@@ -620,7 +620,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "12",
+        "GITHUB_RUN_NUMBER": "13",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1094,7 +1094,7 @@ NATIVE_SIGNALS = {
     "wait": r"timed? ?out (?:while )?waiting|wait(?:ing)? for .{0,80} timed out|waitforexistence",
     "foreground": r"did not (?:reach|enter|transition to|become|bring .{0,64} to) (?:the )?foreground|must reach the foreground|waiting .{0,80}foreground|failed to .{0,60}foreground|never .{0,48}foreground",
     "element": r"not hittable|not visible|failed to (?:find|tap)|no matches found|unable to reveal|waitforexistence|element .{0,60}(?:exist|visible|hittable)",
-    "assertion": r"XCTAssert|XCTFail|assertion failed",
+    "assertion": r"XCTAssert|XCTFail|assertion fail(?:ed|ure)",
     "daemon": r"test manager daemon|testmanagerd|test runner .{0,48}(?:connect|respond)|(?:connection|communication).{0,48}(?:runner|daemon)|DTXConnection",
     "bundle-load": r"(?:load|inject).{0,60}(?:test bundle|\.xctest)|(?:bundle|\.xctest).{0,48}(?:not be loaded|failed to load)|injection failed",
     "bootstrap": r"early unexpected exit|bootstrapp?ing|failed to bootstrap|test runner exited",
@@ -1177,21 +1177,260 @@ def evidence(target, source, text, index=0, **values):
     return row
 
 
+# Only known technical terms can cross the log boundary. A matching
+# exception class alone never establishes an assertion or a throw site.
+SYSTEM_NAMES = set(
+    """
+UIApplication UIApplicationMain UIApplicationInstantiateSingleton UIApplicationDelegate UIApplicationSceneManifest
+UIScene UISceneDelegate UISceneSession UISceneConfiguration UISceneConnectionOptions UIWindow UIWindowScene
+UIWindowSceneDelegate UIViewController UIView UIButton UIControl UIScrollView UILabel UITableView UITableViewCell
+UICollectionView UICollectionViewLayout UICollectionViewCell UICollectionViewFlowLayout UITextField
+UIHostingController UINavigationController UINavigationBar UINavigationItem UITabBarController UIStackView
+UIGestureRecognizer UIKeyboardImpl UIResponder UITraitCollection UIFont UIStoryboard UINib NSLayoutConstraint
+NSLayoutAnchor NSLayoutManager NSBundle NSException NSObject NSDictionary NSArray NSString NSUserDefaults NSThread
+NSAssertionHandler NSNotificationCenter NSApplication NSRunLoop NSProcessInfo NSFileManager NSOperationQueue
+XCTest XCTestCore XCTestCase XCTestSuite XCTestDriver XCTestObservationCenter XCTestConfiguration
+XCTRunner XCTRunnerDaemonSession XCUIApplication XCUIElement XCTestManager SwiftUI UIKit UIKitCore Foundation
+CoreFoundation AppKit GraphicsServices FrontBoardServices FBSScene FBSSceneSettings UIApplicationSceneSettings
+UISceneLifecycle UIApp UIWindowSceneSessionRoleApplication Roomwork RoomworkApp RoomworkTests Workspace PhoneVault
+""".split()
+)
+SYMBOLS = set(
+    """
+__exceptionPreprocess objc_exception_throw objc_exception_rethrow UIApplicationMain UIApplicationInstantiateSingleton
+_UIApplicationMain _UIApplicationMainPreparations _UIApplicationMainWithInfo _UIApplicationLoadEnvironment
+_UIApplicationInitialize _UIApplicationInitializeWithContext UIApplicationInitialize NSApplicationMain
+UIApplicationDelegateClassName NSStringFromClass NSClassFromString dispatch_assert_queue
+_dispatch_call_block_and_release _dispatch_client_callout _dispatch_main_queue_drain CFRunLoopRunSpecific
+GSEventRunModal swift_task_checkIsolated main start RoomworkApp.main RoomworkApp.init RoomworkApp.body
+SwiftUI.App.main SwiftUI.runApp RoomworkApp_main Roomwork_main XCTestMain XCTMain
+""".split()
+)
+PARTS = set(
+    """
+a an and as at for from in is it of on or to with without by the not if can did will should has do
+app application delegate main run start launch scene configuration manifest session connection sessions
+connect connecting create creation new init initialize finish initialization shared singleton principal class
+load loaded loadable nib storyboard named bundle method object function file line number description failure
+handle handler raise format exception assertion invalid parameter check require ensure validate perform
+window windows root controller child parent view views event events add remove insert update set get make
+install transition content display layout size collection table index path cell item constraints anchor subview
+navigation bar title tab stack data source visible register observer trait environment options role request
+activation activate active state lifecycle foreground background notification system client
+test tests runner host manager daemon suite case default begin end action send execute executable process
+processes identifier interaction user interface device target context info key value build prepare setup
+initial initializers before after block completion queue thread accessor return error reason result status
+hidden first responder subclass conforms protocol launchable initializing
+""".split()
+)
+WORDS = set(
+    """
+a about after all already also an and another any app application apps are as at attempt attempted back
+be because been before being by called can cannot class could does each end expected failed failing first
+for found from given had has have if in initialized instance instead into invalid is it launch loaded may
+more must named needs never no not of on once one only or passed provided requires run satisfying second
+set should single than that the there this to twice unable unexpected unknown until used using valid was
+when while will with within without allowed available able support supported present missing parameter
+main thread queue background foreground actor process running initialization initialize instantiated create
+created creating delegate implement implements conform conforms protocol subclass principal object selector
+method function call calling required key value nil null non empty true false nonnil argument type return
+returned shared singleton initial root window windows view controller scene scenes configuration manifest
+session sessions connection options lifecycle bundle executable identifier info plist storyboard nib load
+find resource path file test tests runner host target linked framework library registered update updates
+layout constraint constraints activate anchors hierarchy common ancestor index section items item number
+data source cell collection table row navigation bar stack exception failure assertion condition unrecognized
+sent message invalidation default access state operation active activation use enabled
+disabled specified provide either both screen device interface invalidating
+""".split()
+)
+TECHNICAL = set(
+    """
+app application apps class launch main thread queue actor process delegate protocol subclass selector nil
+singleton instance initialized bundle storyboard nib window windows scene session configuration manifest
+view controller parameter assertion layout constraint constraints test tests runner host method exception
+""".split()
+)
+IMAGES = set((TOKENS["framework"] + " " + TOKENS["app"]).split()) | {
+    "GraphicsServices",
+    "FrontBoardServices",
+    "libdispatch.dylib",
+    "libswift_Concurrency.dylib",
+    "XCTestSupport",
+    "XCTestSwiftSupport",
+    "XCTAutomationSupport",
+    "AppKit",
+    "CoreGraphics",
+    "CoreAutoLayout",
+    "AttributeGraph",
+}
+HEADER = re.compile(
+    r"^[ \t]*(?:(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T])?[0-9:]{8}(?:\.[0-9]{1,9})?(?:[+-][0-9:]{4,5}|Z)?[ \t]+)?"
+    r"(?:([A-Za-z0-9._-]{1,80}\[[0-9]{1,12})(?::[0-9a-fA-F]{1,16})?\][ \t]+)?"
+    r"(?:\[[A-Za-z0-9._-]{1,64}\][ \t]+)?(?:\*{3} )?"
+    r"(Assertion fail(?:ure|ed) in |Terminating app due to uncaught exception |uncaught exception |First throw call stack:)(.*)"
+)
+FRAME = re.compile(r"([0-9]{1,3})\s+([\w.-]{1,64})\s+0x[0-9a-fA-F]{1,16}(?:\s+(.{1,384}))?", re.ASCII)
+
+
+def safe_symbol(value):
+    value = re.sub(r" \+ [0-9]{1,10}$", "", value.strip())
+    if value in SYMBOLS or value in SYSTEM_NAMES:
+        return value
+    if value in ("$s8Roomwork0A3AppV5$mainyyFZ", "Roomwork.RoomworkApp.$main()", "static Roomwork.RoomworkApp.$main()"):
+        return "RoomworkApp.main"
+    method = re.fullmatch(r"([+-])\[([A-Za-z]{2,48}) (_?[A-Za-z:]{1,112})\]", value)
+    if method and method[2] in SYSTEM_NAMES and "::" not in value:
+        pieces = re.findall("[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|:|$)", method[3])
+        if "".join(pieces) == method[3].replace(":", "").lstrip("_") and all(p.lower() in PARTS for p in pieces):
+            return value
+        return method[2]
+    return "filtered"
+
+
+def reason_fields(value):
+    if (
+        not value
+        or len(value) > 512
+        or not value.isascii()
+        or not value.isprintable()
+        or any(mark in value for mark in ("::", "%", "\x60"))
+    ):
+        return {"reasonState": "filtered"}
+    # Never tokenize inside a description, path, subexpression or quotation.
+    # Keep only the preceding technical words if the value is dynamic.
+    head = re.split(r"""[<>{}\[\]'"=\\/@]""", value, maxsplit=1)[0]
+    if head != value:
+        value = (head if head.endswith(" ") else head.rpartition(" ")[0]) + " MASK"
+    out = []
+    technical = False
+    for word in value.split():
+        stem = word.rstrip(".,:")
+        if word in (stem, stem + ".", stem + ",", stem + ":") and (
+            stem in SYSTEM_NAMES or stem in SYMBOLS or stem in WORDS or stem.istitle() and stem.lower() in WORDS
+        ):
+            technical |= stem in SYSTEM_NAMES or stem in SYMBOLS or stem.lower() in TECHNICAL
+            out.append(word)
+        elif not out or out[-1] != "[masked]":
+            out.append("[masked]")
+    reason = " ".join(out)
+    if not technical or len(out) < 2 or len(reason) > 200:
+        return {"reasonState": "filtered"}
+    return {"reasonState": "masked" if "[masked]" in out else "retained", "reason": reason}
+
+
+def first_throw(lines):
+    frames = []
+    previous = -1
+    status = "partial"
+    for line in lines:
+        line = line.strip()
+        if line == "(" and previous == -1:
+            continue
+        if line == ")":
+            status = "ordered" if frames else "filtered"
+            break
+        if line.startswith("(0x") and previous == -1:
+            return {"stack": "unsymbolicated"}
+        m = FRAME.fullmatch(line)
+        if not m or int(m[1]) != previous + 1:
+            break
+        previous = int(m[1])
+        if m[2] in IMAGES:
+            frames.append([previous, m[2], safe_symbol(m[3] or "")])
+    project = next((f for f in frames if f[1] in TOKENS["app"].split()), None)
+    selected = frames[:8]
+    if project and project not in selected:
+        selected[-1] = project
+    return {"stack": status, "frames": selected}
+
+
+def incident(text):
+    # A single physical clause and immediately following throw only. Never join
+    # records across noise, different processes or successive terminations.
+    lines = text[-65536:].split("\n")
+    records = []
+    for i, line in enumerate(lines):
+        m = HEADER.fullmatch(line.rstrip("\r"))
+        if m:
+            records.append((i, m[1], m[2], m[3]))
+    errors = [r for r in records if "exception" in r[2]]
+    sites = [r for r in records if r[2].startswith("Assertion")]
+    throws = [r for r in records if r[2].startswith("First")]
+    if not errors and not sites:
+        return {
+            "state": "unavailable"
+            if throws or text.lstrip().startswith("libc++abi: terminating due to uncaught exception")
+            else "absent"
+        }
+    ambiguous = len(errors) > 1 or len(sites) > 1 or len(throws) > 1
+    event = {"reasonState": "unavailable", "stack": "unavailable"}
+    if errors:
+        pos, proc, _, detail = errors[0]
+        kind, sep, clause = detail.partition(", reason:")
+        kind = kind.strip().strip("'\"")
+        event["class"] = kind if kind in TOKENS["exception"].split() else "filtered"
+        if sep:
+            value = clause.strip(" ")
+            event.update(
+                reason_fields(value[1:-1] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else "")
+            )
+        if throws and throws[0][0] == pos + 1 and (not throws[0][1] or throws[0][1] == proc):
+            event.update(first_throw(lines[pos + 2 : pos + 258]))
+        elif throws:
+            ambiguous = True
+        if sites and (sites[0][0] != pos - 1 or sites[0][1] != proc):
+            ambiguous = True
+    if sites and not ambiguous:
+        raw = sites[0][3]
+        symbol, _, location = raw.partition(", ")
+        name, _, number = location.rsplit("/", 1)[-1].partition(":")
+        stem, _, ext = name.partition(".")
+        site = [safe_symbol(symbol)]
+        if (name in SWIFT_FILES or stem in SYSTEM_NAMES and ext in ("m", "mm", "swift", "h")) and re.fullmatch(
+            "[1-9][0-9]{0,4}", number
+        ):
+            site.extend([name, int(number)])
+        event["site"] = site
+    event["state"] = "ambiguous" if ambiguous else "single"
+    return event
+
+
+def case_index(label, target, expected, owner=None):
+    key = label.removesuffix("()")
+    for i, case in enumerate(expected, 1):
+        cls, method = case.split("/")
+        if owner and owner != cls:
+            continue
+        if key in (
+            case,
+            target + "/" + case,
+            target + "." + case,
+            cls + "." + method,
+            target + "." + cls + "." + method,
+            f"-[{cls} {method}]",
+            f"-[{target}.{cls} {method}]",
+        ) or (owner == cls and key == method):
+            return i
+    return 0
+
+
 def terminal_evidence(target, data, expected):
     text = log_tail(data)[0].decode(errors="replace")
-    evidence(target, "xcodebuild", text)
+    evidence(target, "xcodebuild", text, incident=incident(text))
     ordinal = 0
-    for line in text.splitlines()[-512:]:
-        if ": error:" not in line and " : failed" not in line:
+    for line in text.split("\n")[-512:]:
+        if ": error:" in line:
+            field = re.split(r"\s*:\s+", line.partition(": error:")[2].strip(), maxsplit=1)[0]
+        elif " : failed" in line:
+            field = line.partition(" : failed")[0].strip()
+        else:
             continue
-        method = re.search(r"\b(test[A-Za-z0-9_]{1,180})\b", line)
-        if method:
-            index = next((i for i, k in enumerate(expected, 1) if k.endswith("/" + method[1])), 0)
-            if index:
-                ordinal += 1
-                evidence(target, "xcodebuild", line[:8192], index, ordinal=ordinal)
-                if ordinal == 16:
-                    break
+        index = case_index(field, target, expected)
+        if index:
+            ordinal += 1
+            evidence(target, "xcodebuild", line[:8192], index, ordinal=ordinal)
+            if ordinal == 16:
+                break
 
 
 def observations(doc, kind, target, expected, selection):
@@ -1204,22 +1443,26 @@ def observations(doc, kind, target, expected, selection):
 
     summary = kind == "summary"
     shapes = set()
-    pending = [(n, 0, "none", 0, None) for n in reversed(rows(doc.get("testFailures" if summary else "testNodes")))]
+    pending = [
+        (n, 0, "none", 0, None, None) for n in reversed(rows(doc.get("testFailures" if summary else "testNodes")))
+    ]
     count = 0
     for _ in range(512):
         if not pending or count == 16:
             break
-        node, depth, suite, index, duration = pending.pop()
+        node, depth, suite, index, duration, owner = pending.pop()
         if type(node) is not dict or depth > 8:
             continue
         label = short(node.get("name"))
         role = node.get("nodeType")
         if role == "Test Suite":
+            owner = None
             if label in ("All tests", "Selected tests", "System Failures"):
                 suite = label
             elif label in (target, target + ".xctest"):
                 suite = "target"
             elif label.removeprefix(target + ".") in {k.split("/")[0] for k in expected}:
+                owner = label.removeprefix(target + ".")
                 suite = "declared"
             else:
                 suite = "other"
@@ -1228,8 +1471,9 @@ def observations(doc, kind, target, expected, selection):
                 print("Suite shape=" + suite, flush=True)
         if summary or role == "Test Case":
             ident = short(node.get("testIdentifierString") or node.get("testIdentifier") or node.get("nodeIdentifier"))
-            key = ident.removesuffix("()")
-            index = next((i for i, k in enumerate(expected, 1) if key in (k, target + "/" + k, target + "." + k)), 0)
+            index = case_index(ident or label, target, expected, owner)
+            if not summary and label and case_index(label, target, expected, owner) != index:
+                index = 0
             duration = node.get("durationInSeconds")
         nested = rows(node.get("children"))
         if (
@@ -1243,19 +1487,60 @@ def observations(doc, kind, target, expected, selection):
                 values["seconds"] = round(duration, 1)
             text = short(node.get("failureText")) or label
             row = evidence(target, kind, text, index, **values)
-            if not selection:
-                generic = bool(set(row["signals"]) & {"launch", "bootstrap", "host-exit"}) and not any(
-                    key in row for key in ("errors", "exception", "file", "signal", "mach")
+            if target == UI and index:
+                ident = expected[index - 1] + "()"
+                paired = ident.startswith(("PairingTests/testEmptyWorkActions", "PairingTests/testOfflinePaired"))
+                crash = "host-crash" in row["signals"] and not paired
+                wait = paired and (
+                    "wait" in row["signals"] or (row.get("file") == "PairingTests.swift" and row.get("line") == 120)
                 )
-                selection.append(None if generic or not index else (index, expected[index - 1] + "()"))
+                selection.append((0 if crash else 1, index, ident, wait))
+            elif not selection:
+                selection.append(None)
         if not summary and depth < 8:
-            pending.extend((n, depth + 1, suite, index, duration) for n in reversed(nested[: 512 - len(pending)]))
+            pending.extend(
+                (n, depth + 1, suite, index, duration, owner) for n in reversed(nested[: 512 - len(pending)])
+            )
 
 
-def extra_read(bundle, target, choice):
+def activity_steps(raw):
+    if len(raw) > 262144:
+        return []
+    doc = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    pending = [doc]
+    steps = []
+    for _ in range(256):
+        if not pending or len(steps) == 16:
+            break
+        node = pending.pop()
+        if type(node) is list:
+            pending.extend(reversed(node[:64]))
+        elif type(node) is dict:
+            title = node.get("title")
+            if type(title) is str:
+                for role, pattern in (
+                    ("quiescence", r"quiescen|wait for .{0,80} to idle|wait for .{0,80} to settle"),
+                    ("foreground", r"foreground"),
+                    ("launch", r"^(?:launch|open|start)\b"),
+                    ("wait", r"^wait|waitforexistence"),
+                ):
+                    if re.search(pattern, title[:256], re.I):
+                        duration = node.get("durationInSeconds", node.get("duration"))
+                        seconds = (
+                            round(duration, 1) if type(duration) in (float, int) and 0 <= duration <= 300 else None
+                        )
+                        steps.append([role, seconds])
+                        break
+            pending.extend(
+                node[k] for k in ("activities", "childActivities", "subactivities", "children", "testRuns") if k in node
+            )
+    return steps
+
+
+def extra_read(bundle, target, choice, activities=False):
     # Charge optional reads only to slack after both mandatory verdicts. Preserve the
     # hosted command, both result decodes, inventory, teardown and scheduling margins.
-    source = "details" if choice else "console"
+    source = "activities" if activities else "details" if choice else "console"
     reserve = 245 if target == UI else 15
     if capture_end is None or capture_end - time.monotonic() < reserve + 12:
         print(f"Optional {source}=budget", flush=True)
@@ -1264,7 +1549,12 @@ def extra_read(bundle, target, choice):
         tool = ("xcrun", "xcresulttool")
         if choice:
             index, ident = choice
-            args = ("test-results", "test-details", "--test-id", ident)
+            action = "activities" if activities else "test-details"
+            help_text = capture(*tool, "help", "get", "test-results", action, timeout=2)[:8192]
+            if not all(token in help_text for token in ("--test-id", "--path", action)):
+                print(f"Optional {source}=unsupported", flush=True)
+                return True
+            args = ("test-results", action, "--test-id", ident)
         else:
             help_text = capture(*tool, "help", "get", "log", timeout=2)[:8192]
             if not all(token in help_text for token in ("--type", "console", "--path")):
@@ -1273,8 +1563,10 @@ def extra_read(bundle, target, choice):
             index = 0
             args = ("log", "--type", "console")
         raw = capture(*tool, "get", *args, "--path", str(bundle), timeout=5)
-        # Detail output may contain JSON strings with escaped newlines.
-        evidence(target, source, raw[-65536:].replace("\\n", "\n"), index)
+        if activities:
+            evidence(target, source, "", index, steps=activity_steps(raw))
+        else:
+            evidence(target, source, raw[-65536:].replace("\\n", "\n"), index)
         status = "read"
     except CommandTimeout as error:
         print(failure_outcome(error), flush=True)
@@ -1284,7 +1576,7 @@ def extra_read(bundle, target, choice):
         status = "tool"
     except subprocess.SubprocessError:
         status = "teardown"
-    except (ValueError, OSError, OverflowError):
+    except (ValueError, OSError, OverflowError, RecursionError):
         status = "unavailable"
     print(f"Optional {source}={status}", flush=True)
     return status != "teardown"
@@ -1389,8 +1681,15 @@ def run_target(work, config, phone, target, expected, seconds):
         if first == "passed":
             first = status
     if selection and first != "passed" and readable and (safe or target == HOSTED):
-        if not extra_read(bundle, target, selection[0] if safe else None):
-            safe = False
+        choices = sorted(item for item in selection if item)
+        if target == HOSTED:
+            safe = extra_read(bundle, target, None) and safe
+        elif choices:
+            best = choices[0]
+            safe = extra_read(bundle, target, best[1:3])
+            wait = next((item for item in choices if item[3]), None)
+            if safe and wait and best[0] == 0:
+                safe = extra_read(bundle, target, wait[1:3], activities=True)
     return first, safe
 
 
