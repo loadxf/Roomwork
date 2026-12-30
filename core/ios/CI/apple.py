@@ -44,14 +44,14 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "6d34760ce7b45390f57d9df432afd306a05fec39"
-PARENT_MANIFEST = "60416d410429a1fc603c3681cdc924f91e1d7735933fcbd8a33ad6111547b581"
+PARENT = "b8578e6c952b014493ec2d4a6c4c7b4197818c40"
+PARENT_MANIFEST = "2293da854b48b110c45713cf5552a2f821caac58df3801ce0a475f634f4eb3b2"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "66f0466a5b5bb8cd3e6a4fbf8196f95b134cbde7841101609455bfcbfd077376",
-    "core/ios/CI/apple.py": "1551cce629fd81c366d2e759edeaacbdca7ced0b29f56fb60ebe10070392c773",
+    ".github/workflows/roomwork-ios.yml": "787939c3d094ec68edb9666ce43d3cb1d60fdb54f4b9f209af3e4be3257d2301",
+    "core/ios/CI/apple.py": "9b85b52d7eaa33332aad760eaec8a1101e743252bfae58eb1cbb95d74f1617aa",
 }
-SLOT_SHA256 = "07bec025230f9c855dd6ccc6c9b1c9c3743b5489143e0fb7a3317d30c6f10eda"
+SLOT_SHA256 = "0345bc4c30d8b48605bfab2fc5db4a35c7f23b05d7325859f3356194ae883b10"
 
 
 TEXT_SIGNALS = {
@@ -62,7 +62,7 @@ TEXT_SIGNALS = {
     "crash-text": r"\bcrashed\b|crash report|exited with signal",
     "no-tests": r"\bno tests were run\b|executed 0 tests\b",
     "debug dylib": r"Roomwork\.debug\.dylib",
-    "loader": r"dyld|library not loaded|symbol not found|no LC_RPATH|missing framework",
+    "loader": r"(?m)^[ \t]*(?:dyld(?:\[[0-9]{1,12}\])?:[ \t]*)?(?:library not loaded:|symbol not found:)|no LC_RPATH|missing framework",
     "signature": r"code sign|codesign|signature invalid|invalid signature",
     "unsigned": r"code object is not signed at all",
     "sealed-resource": r"a sealed resource is missing or invalid",
@@ -515,7 +515,7 @@ def xcode(work, name, destination, *args):
     run_xcode(work, name, command, float((work / "deadline").read_text()))
 
 
-def run_xcode(work, name, command, deadline):
+def run_xcode(work, name, command, deadline, expected=()):
     started = time.time()
     tick = time.monotonic()
     remaining = int(deadline - started)
@@ -547,6 +547,8 @@ def run_xcode(work, name, command, deadline):
         )
         if name == "simulator-build" and (work / "boot-pending").is_file():
             print("boot=pending", flush=True)
+        if name in TARGETS:
+            terminal_evidence(name, bytes(tail), expected)
         print(last_work(bytes(tail)), flush=True)
 
         raise CommandTimeout("Build deadline exceeded" if name == "simulator-build" else "Test timeout") from None
@@ -562,6 +564,8 @@ def run_xcode(work, name, command, deadline):
             )
         run.stdout.close()
     if run.returncode:
+        if name in TARGETS:
+            terminal_evidence(name, raw, expected)
         print(last_work(raw), flush=True)
     # Allow a short natural exit after the leader, charged to this command.
     settle = min(tick + remaining, time.monotonic() + 0.25)
@@ -616,7 +620,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "11",
+        "GITHUB_RUN_NUMBER": "12",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1084,19 +1088,224 @@ def tree_passed(tree, phone, target, expected):
     check(found == set(expected), "missing")
 
 
-def read_result(kind, bundle, phone, target, expected):
+# Diagnostic matches are observations only. No captured string becomes a verdict or a command.
+NATIVE_SIGNALS = {
+    "launch": r"failed to launch|could not launch|launch (?:failed|denied)|unable to launch|launch request was denied",
+    "wait": r"timed? ?out (?:while )?waiting|wait(?:ing)? for .{0,80} timed out|waitforexistence",
+    "foreground": r"did not (?:reach|enter|transition to|become|bring .{0,64} to) (?:the )?foreground|must reach the foreground|waiting .{0,80}foreground|failed to .{0,60}foreground|never .{0,48}foreground",
+    "element": r"not hittable|not visible|failed to (?:find|tap)|no matches found|unable to reveal|waitforexistence|element .{0,60}(?:exist|visible|hittable)",
+    "assertion": r"XCTAssert|XCTFail|assertion failed",
+    "daemon": r"test manager daemon|testmanagerd|test runner .{0,48}(?:connect|respond)|(?:connection|communication).{0,48}(?:runner|daemon)|DTXConnection",
+    "bundle-load": r"(?:load|inject).{0,60}(?:test bundle|\.xctest)|(?:bundle|\.xctest).{0,48}(?:not be loaded|failed to load)|injection failed",
+    "bootstrap": r"early unexpected exit|bootstrapp?ing|failed to bootstrap|test runner exited",
+    "host-exit": r"(?:host|application|app|Roomwork) .{0,30}(?:exited|terminated)",
+    "host-crash": r"(?:test host|host application|application|app|Roomwork) (?:has )?crashed\b",
+    "signing": r"code ?sign(?:ature|ing)|signature (?:invalid|verification failed)|invalid signature|not signed",
+    "entitlement": r"(?:missing|lacks?|without|requires?|does not have).{0,48}entitlement|entitlement.{0,48}(?:missing|not present)",
+    "configuration": r"Info\.plist|UISceneConfiguration|scene manifest|missing bundle identifier|failed to instantiate|could not find a storyboard",
+    "missing-library": r"(?m)^[ \t]*(?:dyld(?:\[[0-9]{1,12}\])?:[ \t]*)?Library not loaded:",
+    "missing-symbol": r"(?m)^[ \t]*(?:dyld(?:\[[0-9]{1,12}\])?:[ \t]*)?Symbol not found:",
+    "swift-fatal": r"\bfatal error:|swift runtime failure:|unexpectedly found nil while unwrapping",
+    "uncaught": r"uncaught exception|terminating app due to",
+    "selector": r"unrecognized selector sent to",
+    "key-value": r"not key value coding-compliant",
+    "environment-object": r"no observable object|environmentobject .{0,48}missing",
+    "main-thread": r"must be (?:used|called) (?:from|on) (?:the )?main thread|main thread checker:",
+    "sandbox": r"sandbox: .{0,80}deny\(",
+    "launch-denied": r"request was denied|LaunchDenied|application launch disallowed",
+    "process-missing": r"no such process|process (?:is )?not running|application (?:is )?not running",
+    "scene-delegate": r"scene delegate|UISceneSession|UIScene lifecycle",
+    "app-delegate": r"application delegate|UIApplicationMain.{0,48}(?:failed|must)",
+    "privacy-key": r"privacy-sensitive data|usage description|NSLocalNetworkUsageDescription",
+    "nil-unwrap": r"unexpectedly found nil",
+    "precondition": r"precondition failed",
+    "actor-isolation": r"incorrect actor executor|actor-isolated function|swift_task_checkIsolated",
+    "multiple-main": r"there can only be one UIApplication instance",
+    "storyboard": r"could not find a storyboard|could not load NIB",
+    "invalid-cast": r"could not cast value of type",
+}
+DOMAINS = (
+    "FBSOpenApplicationServiceErrorDomain FBSOpenApplicationErrorDomain FBSWorkspaceErrorDomain "
+    "RBSRequestErrorDomain RBSServiceErrorDomain RBSAssertionErrorDomain RBSErrorDomain "
+    "DTXMessageServiceErrorDomain DTXConnectionErrorDomain IDETestOperationsObserverErrorDomain "
+    "IDEFoundationErrorDomain IDELaunchErrorDomain IDEDebugSessionErrorDomain IDETestRunnerErrorDomain "
+    "com.apple.CoreSimulator.SimError com.apple.CoreSimulator.SimLaunchHostService.RequestError "
+    "SimError NSCocoaErrorDomain NSPOSIXErrorDomain NSOSStatusErrorDomain NSMachErrorDomain "
+    "XCTestErrorDomain XCTestManagerErrorDomain XCTRunnerErrorDomain IXErrorDomain MIInstallerErrorDomain "
+    "NSURLErrorDomain NSUnderlyingErrorDomain com.apple.dt.xctest.error"
+).split()
+SWIFT_FILES = [
+    stem + ".swift"
+    for stem in (
+        "Design Handoff PhoneVault ProposalView PythonReview Rooms RoomworkApp Work ClientTests ProposalTests "
+        "RecoveryTests PairingTests Proposal Records Service Workspace"
+    ).split()
+]
+TOKENS = {
+    "exception": "NSInvalidArgumentException NSInternalInconsistencyException NSRangeException NSUnknownKeyException NSGenericException NSInvalidUnarchiveOperationException NSInvalidArchiveOperationException NSMallocException NSFileHandleOperationException XCTestFailureException NSInvalidDestinationException",
+    "signal": "SIGABRT SIGSEGV SIGTRAP SIGILL SIGBUS SIGKILL SIGTERM SIGQUIT SIGFPE",
+    "mach": "EXC_BAD_ACCESS EXC_BREAKPOINT EXC_CRASH EXC_BAD_INSTRUCTION EXC_RESOURCE EXC_GUARD EXC_ARITHMETIC",
+    "framework": "UIKitCore UIKit SwiftUI SwiftUICore XCTest XCTestCore XCUIAutomation Foundation CoreFoundation Security CryptoKit libswiftCore.dylib libobjc.A.dylib QuartzCore CoreSimulator",
+    "app": "Roomwork RoomworkTests RoomworkUITests RoomworkUITests-Runner Roomwork.debug.dylib",
+}
+
+
+def native_fields(text):
+    text = text[-65536:]
+    fields = {"signals": [k for k, pattern in NATIVE_SIGNALS.items() if re.search(pattern, text, re.I | re.ASCII)]}
+    location = re.search(
+        r"(?<![\w.-])(" + "|".join(map(re.escape, SWIFT_FILES)) + r")(?::|\()([1-9][0-9]{0,3})\b", text
+    )
+    if location and location[1] in SWIFT_FILES:
+        fields.update(file=location[1], line=int(location[2]))
+    for key, words in TOKENS.items():
+        prefix = r"(?m)^[ \t]*[0-9]{1,4}[ \t]+" if key in ("framework", "app") else r"(?<![\w.])"
+        match = re.search(prefix + "(" + "|".join(map(re.escape, words.split())) + r")(?![\w.-])", text)
+        if match:
+            fields[key] = match[1]
+    for match in re.finditer(r"\bDomain[ =:]{1,4}([a-zA-Z.]{2,80})[ ,\r\n]{1,8}Code[ =:]{1,4}(-?[0-9]{1,10})\b", text):
+        if match[1] in DOMAINS and -(2**31) <= int(match[2]) < 2**31:
+            fields.setdefault("errors", []).append([match[1], int(match[2])])
+            if len(fields["errors"]) == 3:
+                break
+    return fields
+
+
+def evidence(target, source, text, index=0, **values):
+    row = dict(target=target, source=source, index=index, **values, **native_fields(text))
+    print("Native evidence " + json.dumps(row, separators=(",", ":")), flush=True)
+    return row
+
+
+def terminal_evidence(target, data, expected):
+    text = log_tail(data)[0].decode(errors="replace")
+    evidence(target, "xcodebuild", text)
+    ordinal = 0
+    for line in text.splitlines()[-512:]:
+        if ": error:" not in line and " : failed" not in line:
+            continue
+        method = re.search(r"\b(test[A-Za-z0-9_]{1,180})\b", line)
+        if method:
+            index = next((i for i, k in enumerate(expected, 1) if k.endswith("/" + method[1])), 0)
+            if index:
+                ordinal += 1
+                evidence(target, "xcodebuild", line[:8192], index, ordinal=ordinal)
+                if ordinal == 16:
+                    break
+
+
+def observations(doc, kind, target, expected, selection):
+    # Only walk bounded failure paths, even when the ownership check will reject a suite.
+    def rows(value):
+        return value[:128] if type(value) is list else []
+
+    def short(value):
+        return value[:8192] if type(value) is str else ""
+
+    summary = kind == "summary"
+    shapes = set()
+    pending = [(n, 0, "none", 0, None) for n in reversed(rows(doc.get("testFailures" if summary else "testNodes")))]
+    count = 0
+    for _ in range(512):
+        if not pending or count == 16:
+            break
+        node, depth, suite, index, duration = pending.pop()
+        if type(node) is not dict or depth > 8:
+            continue
+        label = short(node.get("name"))
+        role = node.get("nodeType")
+        if role == "Test Suite":
+            if label in ("All tests", "Selected tests", "System Failures"):
+                suite = label
+            elif label in (target, target + ".xctest"):
+                suite = "target"
+            elif label.removeprefix(target + ".") in {k.split("/")[0] for k in expected}:
+                suite = "declared"
+            else:
+                suite = "other"
+            if suite != "declared" and suite not in shapes:
+                shapes.add(suite)
+                print("Suite shape=" + suite, flush=True)
+        if summary or role == "Test Case":
+            ident = short(node.get("testIdentifierString") or node.get("testIdentifier") or node.get("nodeIdentifier"))
+            key = ident.removesuffix("()")
+            index = next((i for i, k in enumerate(expected, 1) if key in (k, target + "/" + k, target + "." + k)), 0)
+            duration = node.get("durationInSeconds")
+        nested = rows(node.get("children"))
+        if (
+            summary
+            or role == "Failure Message"
+            or (role == "Test Case" and node.get("result") == "Failed" and not nested)
+        ):
+            count += 1
+            values = {"ordinal": count, "suite": suite}
+            if type(duration) in (int, float) and 0 <= duration <= 300:
+                values["seconds"] = round(duration, 1)
+            text = short(node.get("failureText")) or label
+            row = evidence(target, kind, text, index, **values)
+            if not selection:
+                generic = bool(set(row["signals"]) & {"launch", "bootstrap", "host-exit"}) and not any(
+                    key in row for key in ("errors", "exception", "file", "signal", "mach")
+                )
+                selection.append(None if generic or not index else (index, expected[index - 1] + "()"))
+        if not summary and depth < 8:
+            pending.extend((n, depth + 1, suite, index, duration) for n in reversed(nested[: 512 - len(pending)]))
+
+
+def extra_read(bundle, target, choice):
+    # Charge optional reads only to slack after both mandatory verdicts. Preserve the
+    # hosted command, both result decodes, inventory, teardown and scheduling margins.
+    source = "details" if choice else "console"
+    reserve = 245 if target == UI else 15
+    if capture_end is None or capture_end - time.monotonic() < reserve + 12:
+        print(f"Optional {source}=budget", flush=True)
+        return True
+    try:
+        tool = ("xcrun", "xcresulttool")
+        if choice:
+            index, ident = choice
+            args = ("test-results", "test-details", "--test-id", ident)
+        else:
+            help_text = capture(*tool, "help", "get", "log", timeout=2)[:8192]
+            if not all(token in help_text for token in ("--type", "console", "--path")):
+                print("Optional console=unsupported", flush=True)
+                return True
+            index = 0
+            args = ("log", "--type", "console")
+        raw = capture(*tool, "get", *args, "--path", str(bundle), timeout=5)
+        # Detail output may contain JSON strings with escaped newlines.
+        evidence(target, source, raw[-65536:].replace("\\n", "\n"), index)
+        status = "read"
+    except CommandTimeout as error:
+        print(failure_outcome(error), flush=True)
+        status = "timeout"
+    except DiagnosticFailure as error:
+        print(failure_outcome(error), flush=True)
+        status = "tool"
+    except subprocess.SubprocessError:
+        status = "teardown"
+    except (ValueError, OSError, OverflowError):
+        status = "unavailable"
+    print(f"Optional {source}={status}", flush=True)
+    return status != "teardown"
+
+
+def read_result(kind, bundle, phone, target, expected, selection=None):
     try:
         raw = capture(
             "xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(bundle), timeout=RESULT_SECONDS
         )
         doc = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+        if selection is not None and type(doc) is dict:
+            observations(doc, kind, target, expected, selection)
         if kind == "summary":
             summary_passed(doc, phone, len(expected))
         else:
             tree_passed(doc, phone, target, expected)
     except ResultError as error:
         return str(error)
-    except CommandTimeout:
+    except CommandTimeout as error:
+        print(failure_outcome(error), flush=True)
         return "timeout"
     except DiagnosticFailure as error:
         print(failure_outcome(error), flush=True)
@@ -1133,7 +1342,7 @@ def run_target(work, config, phone, target, expected, seconds):
     command_status = "passed"
     safe = True
     try:
-        run_xcode(work, target, command, time.time() + seconds)
+        run_xcode(work, target, command, time.time() + seconds, expected)
     except CommandTimeout:
         command_status = "timeout"
         safe = False
@@ -1152,9 +1361,13 @@ def run_target(work, config, phone, target, expected, seconds):
             safe and not bundle.is_symlink() and not bundle.exists(),
         )
     first = command_status
+    selection = []
+    readable = safe
     for kind in ("summary", "tests"):
-        status = read_result(kind, bundle, phone, target, expected)
+        status = read_result(kind, bundle, phone, target, expected, selection)
         print(f"Result {kind}={status}", flush=True)
+        if kind == "summary" and status == "nonpass" and not selection:
+            selection.append(None)
         if status in {
             "destination",
             "target",
@@ -1171,8 +1384,13 @@ def run_target(work, config, phone, target, expected, seconds):
             "teardown",
         }:
             safe = False
+            if status != "suite":
+                readable = False
         if first == "passed":
             first = status
+    if selection and first != "passed" and readable and (safe or target == HOSTED):
+        if not extra_read(bundle, target, selection[0] if safe else None):
+            safe = False
     return first, safe
 
 
@@ -1304,13 +1522,16 @@ def validate(work, phone, identity, end):
                 reviewed_slot() and (work / "destination").read_text() == phone and product_identity(work) == identity,
                 "XCTest identity changed",
             )
-            require(safe, "Unsafe test continuation")
             if target == UI:
+                require(safe, "Unsafe test continuation")
                 inventory = json.loads(
                     capture("xcrun", "simctl", "list", "devices", "-j", timeout=10), object_pairs_hook=unique_fields
                 )
                 states = [p["state"] for group in inventory["devices"].values() for p in group if p["udid"] == phone]
                 require(states == ["Booted"], "Unexpected simulator")
+            elif not safe:
+                print("Final target safety=unconfirmed", flush=True)
+                require(status != "passed", "Unsafe test continuation")
     require(first == "passed", "XCTest validation failed")
     print("Verified offline XCTest UI=4 hosted=58", flush=True)
 
