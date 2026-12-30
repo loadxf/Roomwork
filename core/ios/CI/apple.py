@@ -37,22 +37,27 @@ INVENTORY_SECONDS = 120
 POST_INVENTORY_SECONDS = 335
 TEST_SECONDS = 525
 RESULT_SECONDS = 20
+HOSTED_FLOOR = 120 + 2 * RESULT_SECONDS + 10
+SIMULATOR_CHECK_SECONDS = 45
 BOOT_RESERVE = 5
 UI = "RoomworkUITests"
 HOSTED = "RoomworkTests"
 TARGETS = (UI, HOSTED)
 capture_end = None
 
-# Bind this slot to the reviewed recipe and the same 31 product inputs as the parent.
-PARENT = "912977607e9ebe76a84b896a15426cd8764d06ce"
-PARENT_MANIFEST = "94e88a9739e9af8e6b5f4771778c7925c2a2a7b92398d587789f5c63739ae3b5"
+# Bind this slot to the reviewed recipe and the reviewed product and test inputs.
+PARENT = "52dc5951fef7afd1d0925c746b0c222605f92521"
+PARENT_MANIFEST = "de31845354442733aca89d80439b472f976deae6cfbb653961148049c8c6ea6d"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "4a0c612a65c43dbc25debd1371a1008d9ebb907fe59bc972928b3245ff0faebe",
-    "core/ios/CI/apple.py": "0dbc3b3eb88341af469dafa85560d9c1c9dbbd27cb2521994d223764a92b7dee",
-    "core/ios/RoomworkUITests/PairingTests.swift": "d0456108efc823a5fad8a870ed27a3b94f90f2cdfd55a94a6ef3f677dd9d1e96",
+    ".github/workflows/roomwork-ios.yml": "5dd8a7dd027ae81d3667ae9fc9d3613babdedb8f9e37ac8818b4de9022089993",
+    "core/ios/CI/apple.py": "1d55ee28f8c7fd043f6dd1f57e90c4462a201d1d5b11554457814ae994a947c7",
+    "core/ios/Roomwork/RoomworkApp.swift": "33ab6ff3ad3a480f47b198ba26a85eab083abf15d076b587c06e320213eba793",
+    "core/ios/RoomworkTests/RecoveryTests.swift": "d934449d929c4ad7018413958f0867feb4a54ab617ee1bd2e03d519e0e929f01",
+    "core/ios/RoomworkUITests/PairingTests.swift": "713c66a3bcbef2a7d89b6b2abeb2d90f794067e287fc938c361dfdfa8a00979c",
+    "core/ios/Shared/Workspace.swift": "3c70804bd0f154ba34198340616a9ddaa2a088d7582fb5d91932a0d422cc91ef",
 }
-SLOT_SHA256 = "12f9dca6220b5e6d538e04df81611b138533cf712287c98806654530cd254f76"
+SLOT_SHA256 = "bd278e80ef6d7b822233e8086c580f98f5b3cd19452d85b1981d7997e2f5ba46"
 
 
 TEXT_SIGNALS = {
@@ -626,7 +631,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "16",
+        "GITHUB_RUN_NUMBER": "17",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1586,7 +1591,13 @@ def observations(doc, kind, target, expected, selection):
             row = evidence(target, kind, text, index, **values)
             if target == UI and index:
                 ident = expected[index - 1] + "()"
-                paired = ident.startswith(("PairingTests/testEmptyWorkActions", "PairingTests/testOfflinePaired"))
+                paired = ident.startswith(
+                    (
+                        "PairingTests/testEmptyWorkActions",
+                        "PairingTests/testOfflinePaired",
+                        "PairingTests/testSlowOfflineLockedRecovery",
+                    )
+                )
                 crash = "host-crash" in row["signals"] and not paired
                 selection.append((0 if crash else 1, index, ident, paired))
             elif not selection:
@@ -1890,28 +1901,53 @@ def build(work):
     return phone, identity
 
 
+def simulator_check(phone, end):
+    # Charge all post-verdict identity checks before sizing this single probe.
+    limit = min(SIMULATOR_CHECK_SECONDS, int(end - time.monotonic()) - HOSTED_FLOOR)
+    with stage("simulator-check", max(0, limit)):
+        require(limit > 0, "Diagnostic deadline reached. Teardown time reserved.")
+        raw = capture("xcrun", "simctl", "list", "devices", "-j", timeout=limit)
+        try:
+            groups = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_constant)["devices"]
+            require(isinstance(groups, dict), "Unexpected simulator")
+            states = []
+            for group in groups.values():
+                require(isinstance(group, list), "Unexpected simulator")
+                for device in group:
+                    udid, state = device["udid"], device["state"]
+                    require(isinstance(udid, str) and udid and isinstance(state, str) and state, "Unexpected simulator")
+                    if udid == phone:
+                        states.append(state)
+            require(states == ["Booted"], "Unexpected simulator")
+        except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+            raise DiagnosticFailure("Unexpected simulator") from None
+        require(end - time.monotonic() >= HOSTED_FLOOR, "Diagnostic deadline reached. Teardown time reserved.")
+
+
 def validate(work, phone, identity, end):
     expected = required_tests()
-    require(len(expected[UI]) == 4 and len(expected[HOSTED]) == 58, "XCTest identity changed")
+    require(len(expected[UI]) == 5 and len(expected[HOSTED]) == 61, "XCTest identity changed")
     config = identity[0][0]
     first = "passed"
-    for target in TARGETS:
-        require(
-            product_identity(work) == identity and (work / "destination").read_text() == phone,
-            "XCTest identity changed",
-        )
-        # Reserve the second target, two independent decodes per target and overhead.
-        reserve = 2 * RESULT_SECONDS + 10
-        if target == UI:
-            reserve += 170 + 2 * RESULT_SECONDS + 20
-        seconds = min(300, int(end - time.monotonic()) - reserve)
-        require(seconds >= 120, "Diagnostic deadline reached. Teardown time reserved.")
-        with stage(target + "-collection", seconds):
-            status, safe = run_target(work, config, phone, target, expected[target], seconds)
-            if first == "passed" and status != "passed":
-                first = status
-                print(f"First failure target={target} reason={first}", flush=True)
-            print(f"Verdict {target}={status}", flush=True)
+    started = set()
+    try:
+        for target in TARGETS:
+            require(
+                product_identity(work) == identity and (work / "destination").read_text() == phone,
+                "XCTest identity changed",
+            )
+            reserve = 2 * RESULT_SECONDS + 10
+            if target == UI:
+                reserve += HOSTED_FLOOR + SIMULATOR_CHECK_SECONDS + 15
+            seconds = min(360 if target == UI else 300, int(end - time.monotonic()) - reserve)
+            require(seconds >= 120, "Diagnostic deadline reached. Teardown time reserved.")
+            with stage(target + "-collection", seconds):
+                started.add(target)
+                status, safe = run_target(work, config, phone, target, expected[target], seconds)
+                if first == "passed" and status != "passed":
+                    first = status
+                    print(f"First failure target={target} reason={first}", flush=True)
+                print(f"Verdict {target}={status}", flush=True)
             check_inputs(work)
             require(
                 reviewed_slot() and (work / "destination").read_text() == phone and product_identity(work) == identity,
@@ -1919,16 +1955,16 @@ def validate(work, phone, identity, end):
             )
             if target == UI:
                 require(safe, "Unsafe test continuation")
-                inventory = json.loads(
-                    capture("xcrun", "simctl", "list", "devices", "-j", timeout=10), object_pairs_hook=unique_fields
-                )
-                states = [p["state"] for group in inventory["devices"].values() for p in group if p["udid"] == phone]
-                require(states == ["Booted"], "Unexpected simulator")
+                simulator_check(phone, end)
             elif not safe:
                 print("Final target safety=unconfirmed", flush=True)
                 require(status != "passed", "Unsafe test continuation")
+    finally:
+        for target in TARGETS:
+            if target not in started:
+                print(f"Verdict {target}=not-run", flush=True)
     require(first == "passed", "XCTest validation failed")
-    print("Verified offline XCTest UI=4 hosted=58", flush=True)
+    print("Verified offline XCTest UI=5 hosted=61", flush=True)
 
 
 def cleanup(work):

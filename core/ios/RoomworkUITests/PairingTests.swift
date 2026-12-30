@@ -191,6 +191,41 @@ final class PairingTests: XCTestCase {
             XCTAssertTrue(app.tabBars.buttons["Work"].wait(for: \.isSelected, toEqual: true, timeout: 5))
         }
     }
+
+    @MainActor func testSlowOfflineLockedRecoveryKeepsResetConfirmationAndEntersPairView() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-OfflinePairedFixture", "-SlowOfflineRecovery"]
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        let warning = app.descendants(matching: .any)["access-warning"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 12))
+        XCTAssertTrue(warning.label.contains("Host unreachable"))
+        let retry = app.buttons["Check access again"]
+        let reset = app.buttons["Reset this phone"]
+        XCTAssertTrue(reset.waitForExistence(timeout: 5))
+        let checking = app.staticTexts["access-progress"]
+        XCTAssertTrue(checking.waitForExistence(timeout: 20))
+        XCTAssertTrue(warning.exists)
+        XCTAssertTrue(app.staticTexts["stop-disclaimer"].exists)
+        XCTAssertTrue(retry.exists)
+        XCTAssertFalse(retry.isEnabled)
+        XCTAssertTrue(reset.isHittable)
+        reset.tap()
+        let erase = app.buttons["Erase local pairing and drafts"]
+        XCTAssertTrue(erase.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        // A pending eight-second request and the five-second poll both fit inside this window.
+        XCTAssertFalse(erase.waitForNonExistence(timeout: 16))
+        XCTAssertTrue(erase.isHittable)
+        erase.tap()
+        XCTAssertTrue(app.textFields["origin"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["recovery-poll-observed"].waitForExistence(timeout: 5))
+        let feedback = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@", "Local pairing removed.")
+        ).firstMatch
+        XCTAssertTrue(feedback.waitForExistence(timeout: 5))
+        XCTAssertFalse(reset.exists)
+    }
 }
 
 extension PairingTests {

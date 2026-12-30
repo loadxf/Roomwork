@@ -5,6 +5,9 @@ import SwiftUI
 struct RoomworkApp: App {
     @State private var store: Workspace = {
         #if DEBUG && targetEnvironment(simulator)
+        if SlowRecovery.enabled {
+            return Workspace(vault: PairedFixture(), transport: SlowRecovery())
+        }
         if PairedFixture.enabled {
             observeOffline("init-paired")
             return Workspace(vault: PairedFixture(), transport: PairedTransport())
@@ -48,7 +51,8 @@ struct RoomworkApp: App {
                     Label("Roomwork locked", systemImage: "lock.fill").foregroundStyle(Color.ivory)
                 }
             }
-            .onChange(of: phase) { _, value in
+            .onChange(of: phase, initial: true) { _, value in
+                store.setRecoveryActive(value == .active)
                 if value == .background { store.sleep() }
             }
             .task(id: phase) {
@@ -101,6 +105,23 @@ private final class PairedFixture: Vault {
     func load() throws -> LocalState? { state }
     func save(_ state: LocalState) throws { self.state = state }
     func clear() throws { state = nil }
+}
+
+private actor SlowRecovery: Transport {
+    static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("-SlowOfflineRecovery") }
+    @MainActor static var checks = 0
+    @MainActor static var checksAtPrompt: Int?
+
+    func send(_ request: URLRequest) async throws -> Data {
+        guard request.url?.host == "fixture.invalid", request.httpMethod == "GET",
+              request.url?.path == "/local/v1/private/snapshot" else { throw Failure.denied }
+        let initial = await MainActor.run {
+            Self.checks += 1
+            return Self.checks == 1
+        }
+        if !initial { try await Task.sleep(for: .seconds(8)) }
+        throw Failure.offline
+    }
 }
 
 private actor PairedTransport: Transport {
@@ -199,7 +220,10 @@ private struct UnpairedFixture: Vault, Transport {
 
 struct LockedView: View {
     @Environment(Workspace.self) private var store
+    @Environment(\.scenePhase) private var phase
+
     var body: some View {
+        let request = phase == .active ? store.recoveryRequest : nil
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Roomwork").font(.title2.bold()).foregroundStyle(Color.ivory)
@@ -209,13 +233,22 @@ struct LockedView: View {
                     .accessibilityAddTraits(.isHeader)
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .leading, spacing: 16) {
-                if store.refreshing || store.notice == nil {
-                    ProgressView("Checking access…")
-                } else {
+                if store.accessChecked {
                     WarningLine(store.notice ?? "Check access on desktop.")
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("access-warning")
                     Text("If a Stop is pending, check Work on desktop. This phone can’t confirm termination while disconnected.")
-                    Button("Check access again") { Task { await store.wake() } }.buttonStyle(Primary())
+                        .accessibilityIdentifier("stop-disclaimer")
+                    Button("Check access again") {
+                        if let request { Task { await store.retryAccess(request) } }
+                    }.buttonStyle(Primary()).disabled(request == nil)
                     ResetButton()
+                    Text("Checking access…")
+                        .accessibilityIdentifier("access-progress")
+                        .opacity(store.refreshing ? 1 : 0)
+                        .accessibilityHidden(!store.refreshing)
+                } else {
+                    ProgressView("Checking access…")
                 }
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(Color.ink)
@@ -223,7 +256,9 @@ struct LockedView: View {
                 .padding(.horizontal, 8)
         }
         .scrollDismissesKeyboard(.interactively)
-        .refreshable { await store.refresh() }
+        .refreshable {
+            if let request { await store.retryAccess(request) }
+        }
         .background(Color.forest.ignoresSafeArea())
     }
 }
@@ -246,6 +281,9 @@ struct PairView: View {
     private var pairingForm: some View {
         VStack(alignment: .leading, spacing: 16) {
             #if DEBUG && targetEnvironment(simulator)
+            if SlowRecovery.enabled, let start = SlowRecovery.checksAtPrompt, SlowRecovery.checks > start {
+                Text("Offline check observed").accessibilityIdentifier("recovery-poll-observed")
+            }
             if UnpairedFixture.enabled {
                 Text("Offline pairing fixture").accessibilityIdentifier("fixture")
                     .onAppear { UnpairedFixture.markVisible() }
@@ -418,7 +456,12 @@ struct ResetButton: View {
     @Environment(Workspace.self) private var store
     @State private var confirm = false
     var body: some View {
-        Button(role: .destructive) { confirm = true } label: {
+        Button(role: .destructive) {
+            #if DEBUG && targetEnvironment(simulator)
+            if SlowRecovery.enabled { SlowRecovery.checksAtPrompt = SlowRecovery.checks }
+            #endif
+            confirm = true
+        } label: {
             Text("Reset this phone").foregroundStyle(Color.danger)
         }.frame(minHeight: 44).tint(Color.danger)
             .confirmationDialog("Forget this pairing?", isPresented: $confirm, titleVisibility: .visible) {

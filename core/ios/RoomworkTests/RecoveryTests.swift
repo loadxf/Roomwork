@@ -738,4 +738,137 @@ final class RecoveryTests: XCTestCase {
         XCTAssertTrue(store.canPrepare)
         XCTAssertTrue(script.replies.isEmpty)
     }
+
+    @MainActor func testVaultRetryReloadsPairingAndPreservesWarningUntilAuthorized() async throws {
+        final class Unavailable: Vault {
+            var loads = 0
+            func load() throws -> LocalState? {
+                loads += 1
+                if loads == 1 { throw Failure.storage }
+                return MemoryVault().state
+            }
+            func save(_ state: LocalState) { XCTFail("Unexpected write") }
+            func clear() { XCTFail("Unexpected reset") }
+        }
+        let vault = Unavailable()
+        let transport = HeldSnapshot()
+        let store = Workspace(vault: vault, transport: transport)
+        store.setRecoveryActive(true)
+        XCTAssertNil(store.recoveryRequest)
+        XCTAssertFalse(store.accessChecked)
+        await store.wake()
+        XCTAssertNil(store.local)
+        XCTAssertTrue(store.vaultFailure)
+        XCTAssertTrue(store.locked)
+        let request = try XCTUnwrap(store.recoveryRequest)
+        let retry = Task { await store.retryAccess(request) }
+        await fulfillment(of: [transport.started], timeout: 3)
+        XCTAssertEqual(vault.loads, 2)
+        XCTAssertNotNil(store.local)
+        XCTAssertTrue(store.refreshing && store.locked && store.accessChecked)
+        XCTAssertEqual(store.notice, Failure.storage.message)
+        XCTAssertNil(store.recoveryRequest)
+        await store.retryAccess(request)
+        XCTAssertEqual(vault.loads, 2)
+        await transport.finish(try fixture("snapshot"))
+        await retry.value
+        XCTAssertTrue(store.writable)
+        XCTAssertNil(store.notice)
+        XCTAssertFalse(store.vaultFailure)
+    }
+
+    @MainActor func testWarmLockRetryRetainsFailureAndSeparateStopNotice() async throws {
+        var clock = Date()
+        let snapshot = try fixture("snapshot")
+        let script = Script([.success(snapshot), .failure(.offline), .success(snapshot),
+                             .failure(.insecure), .success(snapshot)])
+        let store = Workspace(vault: MemoryVault(), transport: script, now: { clock })
+        store.setRecoveryActive(true)
+        await store.wake()
+        clock.addTimeInterval(121)
+        await store.refresh()
+        XCTAssertTrue(store.locked && store.accessChecked)
+        XCTAssertEqual(store.notice, Failure.offline.message)
+        let stale = try XCTUnwrap(store.recoveryRequest)
+        store.setRecoveryActive(false)
+        store.setRecoveryActive(true)
+        await store.retryAccess(stale)
+        XCTAssertEqual(script.requests.count, 2)
+        store.notice = "Stop unconfirmed"
+        await store.retryAccess(try XCTUnwrap(store.recoveryRequest))
+        XCTAssertTrue(store.writable)
+        XCTAssertEqual(store.notice, "Stop unconfirmed")
+        await store.refresh()
+        XCTAssertTrue(store.locked)
+        XCTAssertEqual(store.notice, Failure.insecure.message)
+        await store.retryAccess(try XCTUnwrap(store.recoveryRequest))
+        XCTAssertTrue(store.writable)
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(script.requests.count, 5)
+    }
+
+    @MainActor func testWhileLockedLateRetryCannotUndoResetSleepOrCancellation() async throws {
+        for outcome in ["reset", "sleep", "cancel", "inactive"] {
+            let transport = HeldSnapshot(failFirst: true)
+            let vault = MemoryVault()
+            let store = Workspace(vault: vault, transport: transport)
+            store.setRecoveryActive(true)
+            await store.wake()
+            let request = try XCTUnwrap(store.recoveryRequest)
+            let retry = Task { await store.retryAccess(request) }
+            await fulfillment(of: [transport.started], timeout: 3)
+            XCTAssertTrue(store.refreshing && store.locked && store.accessChecked)
+            XCTAssertEqual(store.notice, Failure.offline.message)
+            switch outcome {
+            case "reset": store.reset("Removed")
+            case "sleep": store.sleep()
+            case "inactive": store.setRecoveryActive(false)
+            default:
+                store.notice = nil
+                retry.cancel()
+            }
+            await transport.finish(try fixture("snapshot"))
+            await retry.value
+            await store.retryAccess(request)
+            XCTAssertNil(store.inbox)
+            XCTAssertFalse(store.refreshing)
+            XCTAssertEqual(store.locked, outcome != "reset")
+            if outcome == "reset" {
+                XCTAssertNil(vault.state)
+                XCTAssertEqual(store.notice, "Removed")
+            } else if outcome == "cancel" {
+                XCTAssertTrue(store.accessChecked)
+                XCTAssertNil(store.notice)
+                XCTAssertNotNil(store.recoveryRequest)
+            } else {
+                XCTAssertNil(store.recoveryRequest)
+            }
+        }
+    }
+}
+
+private actor HeldSnapshot: Transport {
+    nonisolated let started = XCTestExpectation(description: "Snapshot requested")
+    private var pending: CheckedContinuation<Data, Never>?
+    private var failFirst: Bool
+    private var requested = false
+
+    init(failFirst: Bool = false) { self.failFirst = failFirst }
+
+    func send(_ request: URLRequest) async throws -> Data {
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.path, "/local/v1/private/snapshot")
+        if failFirst { failFirst = false; throw Failure.offline }
+        guard !requested else { XCTFail("Duplicate retry"); throw Failure.offline }
+        requested = true
+        return await withCheckedContinuation { continuation in
+            pending = continuation
+            started.fulfill()
+        }
+    }
+
+    func finish(_ data: Data) {
+        pending?.resume(returning: data)
+        pending = nil
+    }
 }

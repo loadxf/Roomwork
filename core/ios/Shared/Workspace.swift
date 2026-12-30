@@ -74,7 +74,13 @@ final class Workspace {
     private var refreshSerial = 0
     private var sendingStops: Set<String> = []
     private(set) var deniedRooms: Set<String> = []
-    var notice: String?
+    private(set) var accessChecked = false
+    private var recoveryActive = false
+    private var recoveryID = UUID()
+    private var accessNotice = false
+    var notice: String? {
+        didSet { accessNotice = false }
+    }
 
     init(vault: Vault, transport: Transport, now: @escaping () -> Date = Date.init) {
         self.now = now
@@ -86,7 +92,29 @@ final class Workspace {
     var writable: Bool { inbox?.localOnly == true && !locked && !offline && !busy && local?.pending == nil }
     var pending: [PendingStop] { local?.stops ?? [] }
 
+    // Bind both gestures to the visible, idle check. A queued gesture cannot start a later one.
+    var recoveryRequest: UUID? {
+        recoveryActive && locked && accessChecked && !refreshing && !busy ? recoveryID : nil
+    }
+
+    func setRecoveryActive(_ active: Bool) {
+        recoveryActive = active
+        recoveryID = UUID()
+        if !active && locked && refreshing { invalidateRead() }
+    }
+
+    func retryAccess(_ request: UUID) async {
+        guard !Task.isCancelled, request == recoveryRequest else { return }
+        if vaultFailure || service == nil {
+            await wake()
+        } else {
+            await refresh()
+        }
+    }
+
     func sleep() {
+        recoveryID = UUID()
+        accessChecked = false
         generation = UUID()
         locked = true
         inbox = nil
@@ -105,23 +133,41 @@ final class Workspace {
     }
 
     func wake() async {
+        guard !Task.isCancelled else { return }
+        let recovering = locked && accessChecked
+        let warning = notice
+        let wasAccessNotice = accessNotice
         sleep()
+        if recovering {
+            accessChecked = true
+            notice = warning
+            accessNotice = wasAccessNotice
+        }
         vaultFailure = false
         do {
             local = try vault.load()
-            guard let device = local?.connection.device else { locked = false; return }
+            guard let device = local?.connection.device else {
+                if accessNotice { notice = nil }
+                locked = false
+                return
+            }
             guard let expiry = device.expiresAt.instant, expiry > now() else { reset(Failure.unauthorized.message); return }
             await refresh()
         } catch {
             storageFailed()
-            if error as? Failure == .orphanedCredential { notice = Failure.orphanedCredential.message }
+            if error as? Failure == .orphanedCredential {
+                notice = Failure.orphanedCredential.message
+                accessNotice = true
+            }
         }
     }
 
     private func storageFailed() {
         sleep()
         vaultFailure = true
+        accessChecked = true
         notice = Failure.storage.message
+        accessNotice = true
     }
 
     func reset(_ message: String) {
@@ -214,6 +260,11 @@ final class Workspace {
 
     func refresh() async {
         guard let service, !refreshing else { return }
+        guard !Task.isCancelled else {
+            if locked { accessChecked = true }
+            return
+        }
+        recoveryID = UUID()
         guard let expiry = service.connection.device.expiresAt.instant, expiry > now() else {
             reset(Failure.unauthorized.message)
             return
@@ -223,10 +274,15 @@ final class Workspace {
         refreshSerial += 1
         let serial = refreshSerial
         refreshing = true
-        defer { if session == generation && serial == refreshSerial { refreshing = false } }
+        defer {
+            if session == generation && serial == refreshSerial {
+                refreshing = false
+                accessChecked = true
+            }
+        }
         do {
             let data: Inbox = try await service.get("/private/snapshot")
-            guard session == generation, serial == refreshSerial else { return }
+            guard !Task.isCancelled, session == generation, serial == refreshSerial else { return }
             try data.validate(device: service.connection.device)
             guard let expiry = service.connection.device.expiresAt.instant, expiry > now() else {
                 throw Failure.unauthorized
@@ -246,17 +302,21 @@ final class Workspace {
             lastSync = now()
             inbox = data
             locked = false
-            if offline || notice == Failure.incompatible.message || notice == Failure.denied.message { notice = nil }
+            if accessNotice { notice = nil }
             offline = false
             await deliverStops()
         } catch {
-            guard session == generation, serial == refreshSerial else { return }
+            guard !Task.isCancelled, session == generation, serial == refreshSerial else { return }
             fail(error, rootRead: true)
-            if generation == session { _ = retainWarmSession() }
+            if generation == session {
+                if !cancelled(error) { accessNotice = true }
+                _ = retainWarmSession()
+            }
         }
     }
 
     private func invalidateRead() {
+        recoveryID = UUID()
         refreshSerial += 1
         refreshing = false
     }
