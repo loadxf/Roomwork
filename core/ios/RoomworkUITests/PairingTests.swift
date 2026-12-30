@@ -13,16 +13,16 @@ private enum RevealStep {
 }
 
 final class PairingTests: XCTestCase {
-    @MainActor private func launch(extra: [String] = []) -> XCUIApplication {
+    @MainActor private func launch(extra: [String] = [], probe: Int? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-OfflinePairingFixture"] + extra
         app.launch()
         let foreground = app.wait(for: .runningForeground, timeout: 15)
-        let stage = foreground ? "" : observe(app, extra.isEmpty ? 3 : 4, "unpaired:foreground")
+        let stage = foreground ? "" : observe(app, probe ?? (extra.isEmpty ? 3 : 4), "unpaired:foreground")
         XCTAssertTrue(foreground, "The pairing app must reach the foreground " + stage)
         let found = app.staticTexts["fixture"].waitForExistence(timeout: 8)
-        let report = found ? "" : observe(app, extra.isEmpty ? 3 : 4, "unpaired:fixture")
+        let report = found ? "" : observe(app, probe ?? (extra.isEmpty ? 3 : 4), "unpaired:fixture")
         XCTAssertTrue(found, report)
         return app
     }
@@ -119,7 +119,7 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(app.buttons["Pair this phone"].isEnabled)
     }
 
-    @MainActor private func paired(emptyWork: Bool = false) -> XCUIApplication {
+    @MainActor private func paired(emptyWork: Bool = false, light: Bool = false, probe: Int? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-OfflinePairedFixture", "-AppleInterfaceStyle", "Dark"]
@@ -141,13 +141,19 @@ final class PairingTests: XCTestCase {
          "stop_state":"active","status":"Checking","provider_state":"not_started","billing_state":"not_applicable",
          "created_at":"","updated_at":"","revision":4,"can_stop":true,"timeline":[],"receipt_id":null}]}
         """#
+        if light { app.launchArguments[2] = "Light" }
+        app.launchEnvironment["FIXTURE_ROOM"] = #"""
+        {"room":{"room_id":"room_demo","visibility":"solo","name":"Demo Python","template":"starter","audience_epoch":1,
+                 "bots":[{"bot_id":"bot_one","role":"coder","name":"Coder"},{"bot_id":"bot_two","role":"checker","name":"Checker"}]},
+         "cursor":"cur_room","notes":[],"objectives":[]}
+        """#
         if emptyWork {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
             app.launchEnvironment["FIXTURE_LIST"] = #"{"proposals":[]}"#
         }
         app.launch()
         let found = app.staticTexts["Offline paired fixture"].waitForExistence(timeout: 15)
-        let report = found ? "" : observe(app, emptyWork ? 1 : 2, "paired:fixture")
+        let report = found ? "" : observe(app, probe ?? (emptyWork ? 1 : 2), "paired:fixture")
         XCTAssertTrue(found, report)
         return app
     }
@@ -225,6 +231,124 @@ final class PairingTests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(feedback.waitForExistence(timeout: 5))
         XCTAssertFalse(reset.exists)
+    }
+
+    @MainActor private func captureScreen(_ name: String, app: XCUIApplication, showing element: XCUIElement,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        guard app.state == .runningForeground, element.exists, element.isHittable,
+              app.frame.intersects(element.frame), !app.alerts.firstMatch.exists,
+              app.state == .runningForeground else {
+            XCTFail("Expected foreground fixture view", file: file, line: line)
+            return
+        }
+        let attachment = XCTAttachment(data: app.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        guard app.state == .runningForeground else {
+            XCTFail("Fixture lost foreground", file: file, line: line)
+            return
+        }
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor private func checkTarget(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 5), file: file, line: line)
+        XCTAssertGreaterThanOrEqual(element.frame.width, 44, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(element.frame.height, 44, file: file, line: line)
+    }
+
+    @MainActor func testVisualDarkAudiencesAndLandscapeTyping() {
+        let app = paired(probe: 6)
+        app.tabBars.buttons["Rooms"].tap()
+        let room = app.buttons["room-room_demo"]
+        checkTarget(room)
+        room.tap()
+        let shared = app.buttons["New task via Private PM"]
+        XCTAssertTrue(shared.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        XCTAssertTrue(app.navigationBars["Demo Python"].exists)
+        captureScreen("shared-dark", app: app, showing: shared)
+
+        app.tabBars.buttons["Private PM"].tap()
+        let field = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Private PM"].isSelected)
+        captureScreen("private-dark", app: app, showing: field)
+
+        let old = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = old }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        reveal(field, in: app)
+        field.tap()
+        field.typeText("Test")
+        let keys = app.keyboards.firstMatch
+        XCTAssertTrue(keys.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "Test")
+        let scroll = app.scrollViews.firstMatch
+        let visible = scroll.frame.intersection(app.frame)
+        XCTAssertGreaterThanOrEqual(min(visible.maxY, keys.frame.minY) - visible.minY, 44)
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(field.frame.intersection(visible).isEmpty)
+        XCTAssertLessThan(field.frame.minY, keys.frame.minY)
+        captureScreen("typing-wide", app: app, showing: field)
+        let send = app.buttons["Send to PM"]
+        reveal(send, in: app)
+        checkTarget(send)
+    }
+
+    @MainActor func testVisualLightTabsAndWorkTargets() {
+        let app = paired(light: true, probe: 7)
+        let proposal = app.descendants(matching: .any)["proposal-pr_demo"]
+        XCTAssertTrue(proposal.waitForExistence(timeout: 8))
+        checkTarget(proposal)
+        checkTarget(app.buttons["Refresh"])
+        for name in ["Work", "Private PM", "Rooms", "Personal"] {
+            XCTAssertTrue(app.tabBars.buttons[name].isHittable)
+        }
+        XCTAssertTrue(app.tabBars.buttons["Work"].isSelected)
+        captureScreen("work-light", app: app, showing: proposal)
+        app.tabBars.buttons["Personal"].tap()
+        checkTarget(app.buttons["checklist-itm_one"])
+    }
+
+    @MainActor func testVisualLockedAtLargeType() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-OfflinePairedFixture", "-SlowOfflineRecovery",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityMedium"]
+        app.launch()
+        let warning = app.descendants(matching: .any)["access-warning"]
+        XCTAssertTrue(warning.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        XCTAssertTrue(warning.label.contains("Host unreachable"))
+        XCTAssertFalse(app.navigationBars.firstMatch.exists)
+        captureScreen("locked-large", app: app, showing: warning)
+        let reset = app.buttons["Reset this phone"]
+        reveal(reset, in: app)
+        checkTarget(reset)
+    }
+
+    @MainActor func testVisualPairingErrorWithKeyboardAndCorrection() {
+        let app = launch(extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityMedium"], probe: 9)
+        let origin = app.textFields["origin"]
+        reveal(origin, in: app)
+        origin.tap()
+        origin.typeText("demo")
+        let review = app.buttons["Review address"]
+        reveal(review, in: app)
+        checkTarget(review)
+        review.tap()
+        let error = app.descendants(matching: .any)["address-error"]
+        XCTAssertTrue(error.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(error.label.contains("trusted HTTPS"))
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertLessThan(error.frame.midY, keyboard.frame.minY)
+        XCTAssertFalse(app.secureTextFields["invitation"].exists)
+        captureScreen("address-large", app: app, showing: error)
+        reveal(origin, in: app)
+        origin.tap()
+        origin.typeText("x")
+        XCTAssertTrue(error.waitForNonExistence(timeout: 3))
     }
 }
 

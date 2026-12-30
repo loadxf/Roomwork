@@ -15,21 +15,22 @@ struct WorkView: View {
                     Text(verbatim: command.review(in: data)).font(.body.weight(.medium))
                     if let destination = data.rooms.first(where: { command.path == "/rooms/\($0.id)/notes" }) {
                         NavigationLink("Check notes in \(destination.name)", value: Route.room(destination.id))
-                            .frame(minHeight: 44)
+                            .buttonStyle(TextAction())
                     } else {
-                        Button("Check activity") { Task { await store.refresh() } }.frame(minHeight: 44)
+                        Button("Check activity") { Task { await store.refresh() } }.buttonStyle(TextAction())
                     }
                     Button("Retry this exact request") { Task { await store.resumeCommand() } }
                         .buttonStyle(Primary()).disabled(store.offline || !data.localOnly)
                     Button("Remove retry after checking activity") { abandoning = command }
-                        .disabled(store.offline || store.reconciledCommand != command.id).frame(minHeight: 44)
+                        .disabled(store.offline || store.reconciledCommand != command.id).buttonStyle(TextAction())
                     Divider()
                 }
                 ForEach(store.local?.rejectedStops ?? []) { stop in
-                    WarningLine("Stop not accepted for \(stop.id), revision \(stop.revision). Work may continue.")
-                    Button("Check current activity") { Task { await store.refresh() } }.frame(minHeight: 44)
+                    WarningLine("Stop wasn’t accepted for revision \(stop.revision). Work may continue.")
+                    Text(verbatim: "Reference · \(stop.id)").font(.caption.monospaced()).foregroundStyle(Color.slate)
+                    Button("Check current activity") { Task { await store.refresh() } }.buttonStyle(TextAction())
                     Button("Dismiss this Stop notice") { store.acknowledgeStop(stop) }
-                        .disabled(store.offline).frame(minHeight: 44)
+                        .disabled(store.offline).buttonStyle(TextAction())
                 }
                 if !data.runnerAvailable { WarningLine("Runner unavailable. Review work here or check the runner on desktop.") }
                 if work.isEmpty && requests.isEmpty && store.proposals.isEmpty {
@@ -38,8 +39,8 @@ struct WorkView: View {
                     if !data.rooms.contains(where: \.project) {
                         NavigationLink("Create project", value: Route.create).buttonStyle(Primary())
                     }
-                    Button("Message PM privately") { selectedTab = .pm }.frame(minHeight: 44)
-                    Button("Save a personal item") { selectedTab = .personal }.frame(minHeight: 44)
+                    Button("Message PM privately") { selectedTab = .pm }.buttonStyle(TextAction())
+                    Button("Save a personal item") { selectedTab = .personal }.buttonStyle(TextAction())
                 } else {
                     let needs = work.filter(\.needsAttention)
                     if !needs.isEmpty || !requests.isEmpty {
@@ -127,7 +128,7 @@ struct GoalRow: View {
                     }
                     Spacer()
                     Image(systemName: "chevron.right").accessibilityHidden(true)
-                }.multilineTextAlignment(.leading).frame(minHeight: 44)
+                }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             if goal.stoppable { StopButton(goal: goal) }
         }
@@ -158,7 +159,8 @@ struct StopButton: View {
         if store.pending.contains(where: { $0.id == goal.id }) {
             Label("Stop pending", systemImage: "clock").foregroundStyle(Color.danger)
         } else if store.canStop(goal) {
-            StopControl(target: "attempt \(goal.attempt) · \(goal.releasedText)") {
+            let excerpt = String(decoding: goal.releasedText.utf8.prefix(80), as: UTF8.self)
+            StopControl(target: "attempt \(goal.attempt) · \(excerpt)") {
                 Task { await store.stop(goal) }
             }
         } else {
@@ -197,7 +199,7 @@ struct GoalView: View {
                     } else {
                         WarningLine("Proof unavailable. Don’t rely on the status alone.")
                         Button("Check proof again") { Task { receipt = await store.proof(goal) } }
-                            .disabled(store.offline).frame(minHeight: 44)
+                            .disabled(store.offline).buttonStyle(TextAction())
                     }
                 }
                 Heading("PM additions")
@@ -215,10 +217,10 @@ struct GoalView: View {
                 } else if goal.stopState == "unconfirmed" {
                     Text("No replacement attempt until the service confirms termination. Check the runner on desktop.")
                 }
-                Button("Check status") { Task { await store.refresh(); await store.loadRoom(roomId) } }.frame(minHeight: 44)
+                Button("Check status") { Task { await store.refresh(); await store.loadRoom(roomId) } }.buttonStyle(TextAction())
             } else if snapshot != nil || store.offline || store.deniedRooms.contains(roomId) {
                 Text("This task is unavailable. Refresh access or check Work on desktop.")
-                Button("Check room access") { Task { await store.loadRoom(roomId) } }.frame(minHeight: 44)
+                Button("Check room access") { Task { await store.loadRoom(roomId) } }.buttonStyle(TextAction())
             } else { ProgressView("Checking room access…") }
         }
         .safeAreaInset(edge: .bottom) {

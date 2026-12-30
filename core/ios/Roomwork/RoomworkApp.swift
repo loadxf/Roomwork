@@ -21,6 +21,20 @@ struct RoomworkApp: App {
     }()
     @Environment(\.scenePhase) private var phase
 
+    init() {
+        let tabs = UITabBarAppearance()
+        tabs.configureWithOpaqueBackground()
+        tabs.backgroundColor = UIColor(Color.forest)
+        for layout in [tabs.stackedLayoutAppearance, tabs.inlineLayoutAppearance, tabs.compactInlineLayoutAppearance] {
+            layout.normal.iconColor = UIColor(Color.ivory)
+            layout.normal.titleTextAttributes = [.foregroundColor: UIColor(Color.ivory)]
+            layout.selected.iconColor = UIColor(Color.mintInk)
+            layout.selected.titleTextAttributes = [.foregroundColor: UIColor(Color.mintInk)]
+        }
+        UITabBar.appearance().standardAppearance = tabs
+        UITabBar.appearance().scrollEdgeAppearance = tabs
+    }
+
     var body: some Scene {
         WindowGroup {
             ZStack {
@@ -48,7 +62,12 @@ struct RoomworkApp: App {
                 .accessibilityHidden(phase != .active)
                 if phase != .active {
                     Color.forest.ignoresSafeArea()
-                    Label("Roomwork locked", systemImage: "lock.fill").foregroundStyle(Color.ivory)
+                    Label("Roomwork locked", systemImage: "lock.fill").foregroundStyle(Color.ivory).padding()
+                }
+            }
+            .onChange(of: store.notice) { _, message in
+                if phase == .active, let message {
+                    UIAccessibility.post(notification: .announcement, argument: message)
                 }
             }
             .onChange(of: phase, initial: true) { _, value in
@@ -157,6 +176,7 @@ private actor PairedTransport: Transport {
         case "/local/v1/private/snapshot":
             if let snapshot { return snapshot }
             key = "FIXTURE_INBOX"
+        case "/local/v1/rooms/room_demo/snapshot": key = "FIXTURE_ROOM"
         case "/proposal/v1/capabilities": key = "FIXTURE_CAPS"
         case "/proposal/v1/proposals": key = "FIXTURE_LIST"
         default: throw Failure.offline
@@ -222,6 +242,15 @@ struct LockedView: View {
     @Environment(Workspace.self) private var store
     @Environment(\.scenePhase) private var phase
 
+    private func checkAccess(_ request: UUID) async {
+        let previous = store.notice
+        guard request == store.recoveryRequest else { return }
+        await store.retryAccess(request)
+        if phase == .active, !Task.isCancelled, store.locked, let message = store.notice, message == previous {
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
     var body: some View {
         let request = phase == .active ? store.recoveryRequest : nil
         ScrollView {
@@ -240,7 +269,7 @@ struct LockedView: View {
                     Text("If a Stop is pending, check Work on desktop. This phone can’t confirm termination while disconnected.")
                         .accessibilityIdentifier("stop-disclaimer")
                     Button("Check access again") {
-                        if let request { Task { await store.retryAccess(request) } }
+                        if let request { Task { await checkAccess(request) } }
                     }.buttonStyle(Primary()).disabled(request == nil)
                     ResetButton()
                     Text("Checking access…")
@@ -253,11 +282,11 @@ struct LockedView: View {
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(Color.ink)
                 .background(Color.page, in: RoundedRectangle(cornerRadius: 20))
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 8).padding(.bottom, 16)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
-            if let request { await store.retryAccess(request) }
+            if let request { await checkAccess(request) }
         }
         .background(Color.forest.ignoresSafeArea())
     }
@@ -269,11 +298,29 @@ struct PairView: View {
     @State private var confirmed = false
     @State private var code = ""
     @State private var invalid = false
+    @FocusState private var editingAddress: Bool
+    @AccessibilityFocusState private var readingHeading: Bool
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         NavigationStack {
-            Page(title: "Roomwork", audience: "Private owner workspace") {
-                pairingForm
+            ScrollViewReader { reader in
+                Page(title: "Roomwork", audience: "Private owner workspace") {
+                    pairingForm
+                }
+                .onChange(of: confirmed) { _, reviewing in
+                    editingAddress = !reviewing
+                    readingHeading = reviewing
+                    reader.scrollTo(reviewing ? "pair-heading" : "address-field", anchor: .top)
+                }
+                .onChange(of: invalid) { _, show in
+                    guard show, phase == .active else { return }
+                    reader.scrollTo("validation", anchor: .center)
+                    UIAccessibility.post(notification: .announcement, argument: Failure.origin.message)
+                }
+                .onChange(of: store.notice) { _, message in
+                    if message != nil && phase == .active { reader.scrollTo("pair-feedback", anchor: .center) }
+                }
             }
         }
     }
@@ -292,36 +339,54 @@ struct PairView: View {
             PMMark()
             Text(confirmed ? "Pair this phone" : "Connect to your desktop")
                 .font(.title.bold()).accessibilityAddTraits(.isHeader)
-            if let notice = store.notice { WarningLine(notice) }
+                .accessibilityFocused($readingHeading).id("pair-heading")
+            if let notice = store.notice {
+                WarningLine(notice).accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("pair-notice").id("pair-feedback")
+            }
             if confirmed {
                 Text(verbatim: origin).font(.body.monospaced()).accessibilityIdentifier("destination")
                 Text("Confirm this address on your own desktop before entering its one-time phone code. Only use synthetic test data.")
                 Text("This phone gets all your private and project messages. It can create projects, share excerpts, retry and stop local work. Only desktop can invite other devices.")
                     .accessibilityIdentifier("phone-scope")
+                Text("One-time phone code").font(.headline).accessibilityHidden(true)
                 SecureField("One-time phone code", text: $code)
                     .textContentType(.oneTimeCode).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation")
+                    .disabled(store.busy)
+                    .onChange(of: code) { _, value in
+                        if !value.isEmpty { store.notice = nil }
+                    }
                 Button("Pair this phone") {
+                    store.notice = nil
                     let challenge = code
                     code = ""
                     Task { await store.pair(origin: origin, code: challenge) }
                 }.buttonStyle(Primary()).disabled(!code.hasText || store.busy)
                 Button("Change address") { confirmed = false; code = ""; store.notice = nil }
-                    .disabled(store.busy).frame(minHeight: 44)
+                    .buttonStyle(TextAction()).disabled(store.busy)
                 if store.busy { ProgressView("Checking code…") }
             } else {
                 Text("Confirm the service’s HTTPS address on your computer. Both devices need access to the same service.")
+                Text("Service address").font(.headline).accessibilityHidden(true)
                 TextField("https://host.local:8766", text: $origin)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("origin")
                     .accessibilityLabel("Service address")
+                    .focused($editingAddress).id("address-field")
+                    .onChange(of: origin) { _, _ in invalid = false }
                 if invalid {
                     WarningLine(Failure.origin.message).accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("address-error")
+                        .accessibilityIdentifier("address-error").id("validation")
                 }
                 Button("Review address") {
                     do { _ = try Endpoint(origin); invalid = false; confirmed = true; store.notice = nil }
-                    catch { invalid = true }
+                    catch {
+                        if invalid, phase == .active {
+                            UIAccessibility.post(notification: .announcement, argument: Failure.origin.message)
+                        }
+                        invalid = true
+                    }
                 }.buttonStyle(Primary()).disabled(origin.isEmpty)
                 Heading("What runs here")
                 Text("PM coordinates starter tasks and Python proposals. This phone can check a manual replacement. Only a local desktop admin can approve one Codex attempt.")
@@ -344,6 +409,7 @@ struct RootStack<Content: View>: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink(value: Route.settings) {
                             Label("Settings", systemImage: "gearshape").foregroundStyle(Color.mintInk)
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                         }
                     }
                 }
@@ -368,10 +434,12 @@ enum DeskTab: Hashable { case work, pm, rooms, personal }
 
 struct Desk: View {
     @Environment(Workspace.self) private var store
+    @Environment(\.verticalSizeClass) private var height
+    @Environment(\.dynamicTypeSize) private var size
     @State private var selectedTab = DeskTab.work
     var body: some View {
         VStack(spacing: 0) {
-            ConnectionBar()
+            if height != .compact && !size.isAccessibilitySize { ConnectionBar() }
             TabView(selection: $selectedTab) {
                 RootStack { WorkView(selectedTab: $selectedTab) }
                     .tabItem { Label("Work", systemImage: "tray.full") }.tag(DeskTab.work)
@@ -379,16 +447,18 @@ struct Desk: View {
                 RootStack { RoomsView() }.tabItem { Label("Rooms", systemImage: "door.left.hand.open") }.tag(DeskTab.rooms)
                 RootStack { PersonalView() }.tabItem { Label("Personal", systemImage: "checklist") }.tag(DeskTab.personal)
             }
+            .tint(Color.mintInk)
+            .toolbarBackground(Color.forest, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
+            .toolbarColorScheme(.dark, for: .tabBar)
         }
         .background(Color.forest.ignoresSafeArea())
         .task(id: store.lastSync) { await store.refreshProposals() }
-        .onChange(of: store.notice) { _, message in
-            if let message { UIAccessibility.post(notification: .announcement, argument: message) }
-        }
     }
 }
 
 struct ConnectionBar: View {
+    var inline = false
     @Environment(Workspace.self) private var store
     @Environment(\.dynamicTypeSize) private var size
     var body: some View {
@@ -412,16 +482,19 @@ struct ConnectionBar: View {
                 }
                 Spacer()
                 Button { Task { await store.refresh() } } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly).frame(width: 44, height: 44).contentShape(Rectangle())
                 }.disabled(store.refreshing).foregroundStyle(Color.mintInk)
             }
             if !store.pending.isEmpty || store.notice != nil || (store.local?.pending != nil && !store.busy)
                 || store.inbox?.localOnly == false {
                 HStack(alignment: .top, spacing: 8) {
-                    ScrollView { messages }
-                        .frame(maxHeight: size.isAccessibilitySize ? 104 : 88)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("Connection details")
+                    if inline {
+                        messages
+                    } else {
+                        ScrollView { messages }
+                            .frame(maxHeight: 88)
+                            .accessibilityLabel("Connection details")
+                    }
                     if store.notice != nil {
                         Button { store.notice = nil } label: {
                             Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
@@ -445,7 +518,8 @@ struct ConnectionBar: View {
                 Text("Local runner or provider changed. New work is blocked.").foregroundStyle(Color.orangeFlag)
             }
             if let notice = store.notice {
-                Text(verbatim: notice).foregroundStyle(Color.ivory)
+                Label { Text(verbatim: notice) } icon: { Image(systemName: "info.circle") }
+                    .foregroundStyle(Color.ivory)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -463,7 +537,8 @@ struct ResetButton: View {
             confirm = true
         } label: {
             Text("Reset this phone").foregroundStyle(Color.danger)
-        }.frame(minHeight: 44).tint(Color.danger)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.tint(Color.danger)
             .confirmationDialog("Forget this pairing?", isPresented: $confirm, titleVisibility: .visible) {
                 Button("Erase local pairing and drafts", role: .destructive) {
                     store.reset("Local pairing removed. Revoke this phone on desktop and check any unfinished work.")
@@ -496,12 +571,24 @@ struct SettingsView: View {
                 }
                 Heading("Device access")
                 Text("Manage paired devices on desktop. Revoking this phone clears saved drafts and pending requests. Work already sent may continue.")
+                if !store.pending.isEmpty {
+                    WarningLine("Wait for pending Stops to be confirmed before revoking. Check Work on desktop.")
+                } else if store.offline {
+                    WarningLine("Reconnect to revoke access. A local reset alone won’t revoke this phone.")
+                } else if store.busy {
+                    Text("Wait for the current request to finish before revoking access.")
+                }
                 Button(role: .destructive) { confirm = true } label: {
                     Text("Revoke this phone").foregroundStyle(Color.danger)
-                }.frame(minHeight: 44).tint(Color.danger)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }.tint(Color.danger)
                     .disabled(store.offline || store.busy || !store.pending.isEmpty)
                     .confirmationDialog("Revoke access and erase local drafts?", isPresented: $confirm, titleVisibility: .visible) {
-                        Button("Revoke this phone", role: .destructive) { Task { await store.revoke() } }
+                        Button("Revoke this phone", role: .destructive) {
+                            Task { if !store.offline { await store.revoke() } }
+                        }.disabled(store.offline || store.busy || !store.pending.isEmpty)
+                    } message: {
+                        Text("This ends access and erases local drafts and requests. Work already sent may continue.")
                     }
                 ResetButton().disabled(store.busy)
             }

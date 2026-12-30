@@ -151,7 +151,7 @@ final class Workspace {
                 locked = false
                 return
             }
-            guard let expiry = device.expiresAt.instant, expiry > now() else { reset(Failure.unauthorized.message); return }
+            guard let expiry = device.expiresAt.instant, expiry > now() else { endAccess(); return }
             await refresh()
         } catch {
             storageFailed()
@@ -170,10 +170,17 @@ final class Workspace {
         accessNotice = true
     }
 
+    private func endAccess() {
+        let message = pending.isEmpty ? Failure.unauthorized.message
+            : "Access ended. A pending Stop may not have arrived. Check Work on desktop before pairing again."
+        reset(message)
+    }
+
     func reset(_ message: String) {
         sleep()
         do {
             try vault.clear()
+            offline = false
             vaultFailure = false
             locked = false
             notice = message
@@ -223,7 +230,7 @@ final class Workspace {
         let fault = error as? Failure ?? .unknown
         switch fault {
         case .unauthorized:
-            reset("Access ended. A pending Stop may not have arrived. Check Work on desktop before pairing again.")
+            endAccess()
         case .denied where !rootRead:
             notice = fault.message
         case .incompatible, .insecure, .denied:
@@ -232,10 +239,14 @@ final class Workspace {
             inbox = nil
             rooms = [:]
             notice = fault.message
+            accessNotice = true
         case .offline, .unknown:
             offline = true
             notice = fault.message
-        default: notice = fault.message
+            accessNotice = true
+        default:
+            notice = fault.message
+            accessNotice = rootRead
         }
     }
 
@@ -245,7 +256,7 @@ final class Workspace {
 
     private func retainWarmSession() -> Bool {
         guard let expiry = local?.connection.device.expiresAt.instant, expiry > now() else {
-            reset(Failure.unauthorized.message)
+            endAccess()
             return false
         }
         guard let lastSync, now().timeIntervalSince(lastSync) <= 120 else {
@@ -260,24 +271,21 @@ final class Workspace {
 
     func refresh() async {
         guard let service, !refreshing else { return }
-        guard !Task.isCancelled else {
-            if locked { accessChecked = true }
-            return
-        }
+        guard !Task.isCancelled else { return }
         recoveryID = UUID()
         guard let expiry = service.connection.device.expiresAt.instant, expiry > now() else {
-            reset(Failure.unauthorized.message)
+            endAccess()
             return
         }
-        if !locked { _ = retainWarmSession() }
         let session = generation
+        if !locked { _ = retainWarmSession() }
+        guard generation == session else { return }
         refreshSerial += 1
         let serial = refreshSerial
         refreshing = true
         defer {
             if session == generation && serial == refreshSerial {
                 refreshing = false
-                accessChecked = true
             }
         }
         do {
@@ -299,6 +307,7 @@ final class Workspace {
                 let needsRoom = data.rooms.contains { command.path == "/rooms/\($0.id)/notes" }
                 if !needsRoom && !busy { reconciledCommand = command.id }
             } else { reconciledCommand = nil }
+            accessChecked = true
             lastSync = now()
             inbox = data
             locked = false
@@ -307,11 +316,10 @@ final class Workspace {
             await deliverStops()
         } catch {
             guard !Task.isCancelled, session == generation, serial == refreshSerial else { return }
+            guard !cancelled(error) else { return }
+            accessChecked = true
             fail(error, rootRead: true)
-            if generation == session {
-                if !cancelled(error) { accessNotice = true }
-                _ = retainWarmSession()
-            }
+            if generation == session { _ = retainWarmSession() }
         }
     }
 
@@ -608,7 +616,7 @@ final class Workspace {
     }
 
     func revoke() async {
-        guard !busy, let service else { return }
+        guard !busy, pending.isEmpty, let service else { return }
         let session = generation
         busy = true
         defer { if generation == session { busy = false } }

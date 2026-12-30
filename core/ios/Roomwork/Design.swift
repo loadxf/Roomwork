@@ -61,22 +61,62 @@ struct WarningLine: View {
     }
 }
 
-struct Page<Content: View>: View {
+struct TextAction: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(enabled ? Color.action : Color.slate)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(configuration.isPressed ? Color.wash : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+    }
+}
+
+struct Page<Content: View, Footer: View>: View {
     let title: String
-    var shared = false
+    let shared: Bool
     let audience: String
-    @ViewBuilder var content: () -> Content
+    let content: () -> Content
+    let footer: () -> Footer
     @Environment(Workspace.self) private var store
+    @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.verticalSizeClass) private var height
+
+    init(title: String, shared: Bool = false, audience: String,
+         @ViewBuilder content: @escaping () -> Content, @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }) {
+        self.title = title
+        self.shared = shared
+        self.audience = audience
+        self.content = content
+        self.footer = footer
+    }
+
+    private var audienceLine: some View {
+        Label { Text(verbatim: audience) } icon: {
+            Image(systemName: shared ? "person.2.fill" : "lock.fill")
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(shared ? Color.forest : Color.mintInk)
+        .padding(.horizontal, 16).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shared ? Color.orangeFlag : Color.forest)
+        .accessibilityAddTraits(.isHeader)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label { Text(verbatim: audience) } icon: {
-                Image(systemName: shared ? "door.left.hand.open" : "lock.fill")
-            }.font(.subheadline.weight(.medium)).foregroundStyle(shared ? Color.action : Color.mintInk)
-                .padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+        let inline = height == .compact || size.isAccessibilitySize
+        VStack(alignment: .leading, spacing: 0) {
+            if !inline { audienceLine }
             ScrollView {
+                if inline {
+                    if store.inbox != nil { ConnectionBar(inline: true) }
+                    audienceLine
+                }
                 LazyVStack(alignment: .leading, spacing: 16) {
                     content()
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                if inline { footer() }
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color.page, in: RoundedRectangle(cornerRadius: shared ? 0 : 20))
@@ -85,6 +125,7 @@ struct Page<Content: View>: View {
             .tint(Color.action)
             .refreshable { await store.refresh() }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { if !inline { footer() } }
         .background((shared ? Color.page : Color.forest).ignoresSafeArea())
         .navigationTitle(Text(verbatim: title)).navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(shared ? Color.page : Color.forest, for: .navigationBar)
@@ -102,7 +143,8 @@ struct Primary: ButtonStyle {
             .foregroundStyle(onForest ? Color.forest : Color.page)
             .background(onForest ? (enabled ? Color.mintInk : Color.quietMint) : (enabled ? Color.action : Color.slate),
                         in: RoundedRectangle(cornerRadius: 12))
-            .opacity(configuration.isPressed ? 0.75 : 1)
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
     }
 }
 
@@ -151,7 +193,10 @@ struct Composer: View {
             if draft.wrappedValue.unicodeScalars.count > 16384 {
                 Text("Shorten this to 16,384 characters.").foregroundStyle(shared ? Color.danger : Color.orangeFlag)
             }
+            Text(verbatim: prompt).font(.subheadline.weight(.semibold))
+                .foregroundStyle(shared ? Color.ink : Color.ivory).accessibilityHidden(true)
             TextField(prompt, text: draft, axis: .vertical)
+                .accessibilityIdentifier("composer")
                 .accessibilityLabel(Text(verbatim: prompt)).textFieldStyle(.plain)
                 .foregroundStyle(Color.ink).tint(Color.action).padding(10)
                 .background(Color.page, in: RoundedRectangle(cornerRadius: 8))

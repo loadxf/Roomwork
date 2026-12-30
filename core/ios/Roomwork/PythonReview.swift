@@ -25,6 +25,8 @@ struct LiteralEditor: UIViewRepresentable {
         return editor
     }
     static func configure(_ editor: UITextView) {
+        editor.textColor = .label
+        editor.backgroundColor = .systemBackground
         editor.smartQuotesType = .no
         editor.smartDashesType = .no
         editor.smartInsertDeleteType = .no
@@ -78,7 +80,7 @@ struct ManualView: View {
                 if let decision = store.local?.decision {
                     WarningLine("Decision pending. Check Work after refresh. Don’t submit again.")
                     if let date = decision.expiresAt.instant { Text("Grant expires \(date, style: .time)") }
-                    Button("Check status") { Task { await store.refresh() } }.frame(minHeight: 44)
+                    Button("Check status") { Task { await store.refresh() } }.buttonStyle(TextAction())
                 } else if let packet = preview {
                     review(packet, item: item, room: room)
                 } else {
@@ -123,7 +125,7 @@ struct ManualView: View {
         Text("Only this phone will see the proposal. The owner service stores both texts in plaintext when you request a preview. Use synthetic Python only. Leaving this screen discards unsent file edits.")
         codeField("Original source.py", text: $source, candidate: false)
         if replacement.text.isEmpty && !source.text.isEmpty {
-            Button("Start replacement from original") { replacement.edit(source.text) }.frame(minHeight: 44)
+            Button("Start replacement from original") { replacement.edit(source.text) }.buttonStyle(TextAction())
         }
         codeField("Your complete replacement", text: $replacement, candidate: true)
         if !replacement.text.isEmpty && replacement.text.utf8.elementsEqual(source.text.utf8) {
@@ -150,7 +152,7 @@ struct ManualView: View {
         Button(candidate ? "Choose replacement file" : "Choose original file") {
             readingCandidate = candidate
             importing = true
-        }.frame(minHeight: 44)
+        }.buttonStyle(TextAction())
         LiteralEditor(buffer: text, label: label).frame(minHeight: 180)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.slate))
             .accessibilityLabel(Text(verbatim: label))
@@ -165,14 +167,14 @@ struct ManualView: View {
             || !packet.manifest.roomName.utf8.elementsEqual(room.name.utf8)
         if changed { WarningLine("Room or audience changed. Edit the files and request a fresh preview.") }
         Button("Decline and keep request private") { decide(packet, item, room, false) }
-            .frame(minHeight: 44).disabled(!store.writable || changed)
+            .buttonStyle(TextAction()).disabled(!store.writable || changed)
         Text(verbatim: "Grant \(packet.grantId)\n\(packet.manifestDigest)").font(.caption.monospaced())
         if let expiry = packet.expiresAt.instant { Text("Expires \(expiry.formatted())") }
         ManifestContent(packet: packet.manifest, room: room)
         Heading("Private original request")
         Text("Unchecked words stay in Private PM.")
         Text(verbatim: item.text)
-        Button("Edit files and review again") { preview = nil }.frame(minHeight: 44)
+        Button("Edit files and review again") { preview = nil }.buttonStyle(TextAction())
         TimelineView(.periodic(from: .now, by: 1)) { timeline in
             if let expiry = packet.expiresAt.instant, expiry > timeline.date {
                 Button("Release to \(room.name) and check") { confirm = true }.buttonStyle(Primary())

@@ -22,7 +22,7 @@ struct PMView: View {
                     Divider()
                 }
             }
-        }.safeAreaInset(edge: .bottom) {
+        } footer: {
             VStack(spacing: 0) {
                 Picker("Message purpose", selection: $thought) {
                     Text("Request").tag(false)
@@ -45,9 +45,9 @@ struct IntakeLink: View {
             NavigationLink(value: Route.intake(item.id)) {
                 Label(item.route == "ambiguous" ? "Several rooms match. Choose privately." : "Review what to share",
                       systemImage: "lock.bubble")
-            }.frame(minHeight: 44)
+            }.buttonStyle(TextAction())
         } else if item.route == "released", let room = item.roomId, let goal = item.objectiveId {
-            NavigationLink("Open released task", value: Route.work(room, goal)).frame(minHeight: 44)
+            NavigationLink("Open released task", value: Route.work(room, goal)).buttonStyle(TextAction())
         } else if item.route == "released" {
             Label("Released. Check Work on an included device.", systemImage: "checkmark")
         } else {
@@ -71,7 +71,7 @@ struct TaskIntake: View {
                 Heading("Draft for \(room?.name ?? "this project")")
                 Text("First send your request privately. Then choose the exact lines to share. Include constraints and keep personal details on separate lines.")
                 Text("This starts a separate request. It won’t change an existing task.")
-            }.safeAreaInset(edge: .bottom) {
+            } footer: {
                 Composer(key: key, prompt: "Describe the change", action: "Send privately to PM") { text in
                     if await store.commit({ try Mutation("/private/intakes", PrivateInput(text: text, intent: "request"), draft: key) }) {
                         sent = store.lastIntake
@@ -102,7 +102,7 @@ struct HandoffView: View {
                 } else if let pending = store.local?.decision {
                     WarningLine("A decision is awaiting confirmation. Check Work before sharing again.")
                     if let expiry = pending.expiresAt.instant { Text("Without a receipt, new reviews reopen after \(expiry, style: .time).") }
-                    Button("Check status") { Task { await store.refresh() } }.frame(minHeight: 44)
+                    Button("Check status") { Task { await store.refresh() } }.buttonStyle(TextAction())
                 } else if completed {
                     Text("Decision sent. Refresh Private PM to see the current result.")
                 } else if let preview, let room = data.rooms.first(where: { $0.id == destination }) {
@@ -127,7 +127,7 @@ struct HandoffView: View {
         }
         let projects = data.rooms.filter(\.project)
         if projects.isEmpty {
-            NavigationLink("Create a project", value: Route.create).frame(minHeight: 44)
+            NavigationLink("Create a project", value: Route.create).buttonStyle(TextAction())
         }
         ForEach(projects) { room in
             Button {
@@ -141,10 +141,10 @@ struct HandoffView: View {
                         if item.candidateRoomIds.contains(room.id) { Text("PM match").font(.subheadline) }
                     }
                     Spacer()
-                }.frame(minHeight: 44)
+                }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityValue(destination == room.id ? "Selected" : "Not selected")
         }
-        Button("Keep everything private") { dismiss() }.frame(minHeight: 44)
+        Button("Keep everything private") { dismiss() }.buttonStyle(TextAction())
         Heading("Original request")
         Text(verbatim: item.text)
         Heading("Select complete excerpts")
@@ -190,7 +190,7 @@ struct HandoffView: View {
         let m = packet.manifest
         Heading("Proposed for \(m.roomName)")
         Button("Decline and keep private") { decide(packet, item: item, room: room, approve: false) }
-            .frame(minHeight: 44).disabled(!store.writable)
+            .buttonStyle(TextAction()).disabled(!store.writable)
         Heading("What the room will see")
         Text(verbatim: m.releasedText).font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.wash, in: RoundedRectangle(cornerRadius: 12))
@@ -206,7 +206,7 @@ struct HandoffView: View {
         Divider()
         Label("Private original", systemImage: "lock").font(.headline)
         Text(verbatim: item.text)
-        Button("Edit choice or excerpts") { preview = nil }.frame(minHeight: 44).disabled(store.busy)
+        Button("Edit choice or excerpts") { preview = nil }.buttonStyle(TextAction()).disabled(store.busy)
         if !data.runnerAvailable { WarningLine("Runner unavailable. Check on desktop, then refresh.") }
         if let issue = store.sharingIssue(room) {
             WarningLine(issue)

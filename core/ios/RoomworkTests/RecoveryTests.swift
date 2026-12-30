@@ -845,6 +845,164 @@ final class RecoveryTests: XCTestCase {
             }
         }
     }
+
+    @MainActor func testWorkspaceAccessFaultsClearButRoomDenialAndOperationsRemain() async throws {
+        let snapshot = try fixture("snapshot")
+        for fault in [Failure.offline, .unknown, .insecure, .incompatible, .denied] {
+            let script = Script([.success(snapshot), .failure(fault), .success(snapshot)])
+            let store = Workspace(vault: MemoryVault(), transport: script)
+            store.setRecoveryActive(true)
+            await store.wake()
+            await store.loadRoom("room_web")
+            XCTAssertEqual(store.notice, fault.message)
+            XCTAssertEqual(store.locked, fault == .insecure || fault == .incompatible)
+            XCTAssertEqual(store.offline, fault == .offline || fault == .unknown)
+            if store.locked { await store.retryAccess(try XCTUnwrap(store.recoveryRequest)) }
+            else { await store.refresh() }
+            XCTAssertTrue(store.writable)
+            XCTAssertEqual(store.notice, fault == .denied ? fault.message : nil)
+            XCTAssertEqual(store.deniedRooms.contains("room_web"), fault == .denied)
+        }
+        let script = Script([.success(snapshot), .failure(.offline), .success(snapshot)])
+        let store = Workspace(vault: MemoryVault(), transport: script)
+        await store.wake()
+        await store.revoke()
+        let feedback = try XCTUnwrap(store.notice)
+        XCTAssertTrue(feedback.contains("Revocation unconfirmed"))
+        await store.refresh()
+        XCTAssertTrue(store.writable)
+        XCTAssertEqual(store.notice, feedback)
+        for message in ["Decision uncertain", "Stop unconfirmed", Failure.offline.message] {
+            script.replies = [.failure(.offline), .success(snapshot)]
+            await store.loadRoom("room_web")
+            store.notice = message
+            await store.refresh()
+            XCTAssertEqual(store.notice, message)
+        }
+    }
+
+    @MainActor func testWorkspaceCancelledColdReadsNeverEnableReset() async throws {
+        let snapshot = try fixture("snapshot")
+        for outcome in ["cancel", "reset", "background", "inactive"] {
+            let transport = HeldSnapshot()
+            let store = Workspace(vault: MemoryVault(), transport: transport)
+            store.setRecoveryActive(true)
+            let cold = Task { await store.wake() }
+            await fulfillment(of: [transport.started], timeout: 3)
+            XCTAssertTrue(store.refreshing)
+            switch outcome {
+            case "reset": store.reset("Removed")
+            case "background": store.sleep()
+            case "inactive": store.setRecoveryActive(false)
+            default: cold.cancel()
+            }
+            await transport.finish(snapshot)
+            await cold.value
+            XCTAssertFalse(store.refreshing)
+            XCTAssertNil(store.inbox)
+            XCTAssertNil(store.recoveryRequest)
+            XCTAssertFalse(store.accessChecked)
+            XCTAssertEqual(store.locked, outcome != "reset")
+            XCTAssertFalse(store.writable)
+        }
+    }
+
+    @MainActor func testWorkspaceTransportCancellationThenLegitimatePoll() async throws {
+        final class Interrupted: Transport {
+            var calls = 0
+            var reply = Data()
+            func send(_ request: URLRequest) async throws -> Data {
+                calls += 1
+                switch calls {
+                case 1: throw URLError(.cancelled)
+                case 2: throw Failure.denied
+                case 3: throw CancellationError()
+                default: return reply
+                }
+            }
+        }
+        let transport = Interrupted()
+        transport.reply = try fixture("snapshot")
+        let store = Workspace(vault: MemoryVault(), transport: transport)
+        store.setRecoveryActive(true)
+        let cancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await store.wake()
+        }
+        await cancelled.value
+        XCTAssertNil(store.local)
+        await store.wake()
+        XCTAssertEqual(transport.calls, 1)
+        XCTAssertTrue(store.locked)
+        XCTAssertFalse(store.accessChecked)
+        XCTAssertNil(store.recoveryRequest)
+        let poll = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await store.refresh()
+        }
+        await poll.value
+        XCTAssertEqual(transport.calls, 1)
+        XCTAssertFalse(store.accessChecked)
+        XCTAssertNil(store.recoveryRequest)
+        await store.refresh()
+        XCTAssertEqual(store.notice, Failure.denied.message)
+        await store.retryAccess(try XCTUnwrap(store.recoveryRequest))
+        XCTAssertTrue(store.accessChecked && store.locked)
+        XCTAssertFalse(store.refreshing)
+        XCTAssertEqual(store.notice, Failure.denied.message)
+        await store.retryAccess(try XCTUnwrap(store.recoveryRequest))
+        XCTAssertTrue(store.writable)
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(transport.calls, 4)
+    }
+
+    @MainActor func testWorkspaceExpiryChecksColdAndWarmJournalBeforeErasing() async throws {
+        let snapshot = try fixture("snapshot")
+        let stop = try Mutation("/proposal/v1/proposals/pr_one/stops", ["expected_revision": 4])
+        for queued in [true, false] {
+            for path in ["cold", "room", "poll", "unauthorized"] {
+                let vault = MemoryVault()
+                let expiry = try XCTUnwrap(vault.state?.connection.device.expiresAt.instant)
+                var clock = expiry.addingTimeInterval(-30)
+                if queued { vault.state?.stops = [PendingStop(goalId: "pr_one", revision: 4, command: stop)] }
+                let script = Script([])
+                let store = Workspace(vault: vault, transport: script, now: { clock })
+                if path == "cold" {
+                    clock = expiry
+                    await store.wake()
+                    XCTAssertTrue(script.requests.isEmpty)
+                } else {
+                    script.replies = [.success(snapshot)]
+                    if queued { script.replies.append(.failure(.offline)) }
+                    await store.wake()
+                    XCTAssertEqual(store.pending.count, queued ? 1 : 0)
+                    let before = script.requests.count
+                    if path != "unauthorized" { clock = expiry }
+                    switch path {
+                    case "room":
+                        script.replies = [.failure(.offline)]
+                        await store.loadRoom("room_web")
+                    case "unauthorized":
+                        script.replies = [.failure(.unauthorized)]
+                        await store.refresh()
+                    default: await store.refresh()
+                    }
+                    XCTAssertEqual(script.requests.count, before + (path == "poll" ? 0 : 1))
+                }
+                let message = try XCTUnwrap(store.notice)
+                XCTAssertEqual(message.contains("Stop may not have arrived"), queued)
+                XCTAssertEqual(message.contains("Check Work on desktop"), queued)
+                if !queued { XCTAssertEqual(message, Failure.unauthorized.message) }
+                XCTAssertNil(vault.state)
+                XCTAssertNil(store.local)
+                XCTAssertNil(store.inbox)
+                XCTAssertTrue(store.rooms.isEmpty && store.pending.isEmpty)
+                XCTAssertFalse(store.writable)
+                await store.refresh()
+                XCTAssertEqual(script.requests.filter { $0.httpMethod == "POST" }.count, queued && path != "cold" ? 1 : 0)
+            }
+        }
+    }
 }
 
 private actor HeldSnapshot: Transport {

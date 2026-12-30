@@ -31,11 +31,11 @@ SIMULATOR = [
 ]
 LIMIT = 12 * 1024 * 1024
 
-# The 21 minute step leaves 30s outside the driver. Boot overlaps the build.
+# The 25 minute step leaves 30s outside the driver. Boot overlaps the build.
 BUILD_SECONDS = 705
 INVENTORY_SECONDS = 120
 POST_INVENTORY_SECONDS = 335
-TEST_SECONDS = 525
+TEST_SECONDS = 765
 RESULT_SECONDS = 20
 HOSTED_FLOOR = 120 + 2 * RESULT_SECONDS + 10
 SIMULATOR_CHECK_SECONDS = 45
@@ -46,18 +46,24 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "52dc5951fef7afd1d0925c746b0c222605f92521"
-PARENT_MANIFEST = "de31845354442733aca89d80439b472f976deae6cfbb653961148049c8c6ea6d"
+PARENT = "aac320e1305bc12ff8481ed0aae756391c7bd341"
+PARENT_MANIFEST = "cd5ecbae7dba8a6fcebce3570238584b315a43c80551db30fca8bd97e9defcb9"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "5dd8a7dd027ae81d3667ae9fc9d3613babdedb8f9e37ac8818b4de9022089993",
-    "core/ios/CI/apple.py": "1d55ee28f8c7fd043f6dd1f57e90c4462a201d1d5b11554457814ae994a947c7",
-    "core/ios/Roomwork/RoomworkApp.swift": "33ab6ff3ad3a480f47b198ba26a85eab083abf15d076b587c06e320213eba793",
-    "core/ios/RoomworkTests/RecoveryTests.swift": "d934449d929c4ad7018413958f0867feb4a54ab617ee1bd2e03d519e0e929f01",
-    "core/ios/RoomworkUITests/PairingTests.swift": "713c66a3bcbef2a7d89b6b2abeb2d90f794067e287fc938c361dfdfa8a00979c",
-    "core/ios/Shared/Workspace.swift": "3c70804bd0f154ba34198340616a9ddaa2a088d7582fb5d91932a0d422cc91ef",
+    ".github/workflows/roomwork-ios.yml": "2409fe98c723abff14b7cd2539d4135e0695fa987c5c6a20a300b74df7e6f265",
+    "core/ios/CI/apple.py": "625dc8aa50c661d55da45742cb6aa94645f497acfd317ff4e91fb243f020bf64",
+    "core/ios/Roomwork/Design.swift": "ab92f08a6b149c25c9c615b6d4407b36cef5032f7b9319980318815665c5fceb",
+    "core/ios/Roomwork/Handoff.swift": "b8bc73fee231704621eadece006084ea4841d7f47cd65db07ef182a35ff7ac92",
+    "core/ios/Roomwork/ProposalView.swift": "406bc8b13619c66314094177f79f6017c722139a7bb244b09bd54b3b3d86cd31",
+    "core/ios/Roomwork/PythonReview.swift": "f52fcdc390f3aa96799f43787c5109e8e7a7a2508fdb1427187696fac2de7631",
+    "core/ios/Roomwork/Rooms.swift": "f166b302758a8bb14399d2b9833476621262981b06417e73b82dbcf28ccc7e65",
+    "core/ios/Roomwork/RoomworkApp.swift": "fb11ff641330ceb405f7ad6aa5e36e03af09ac1456eaea9bc59c5297de25891a",
+    "core/ios/Roomwork/Work.swift": "f60e489390961f8cd7f1404c52b3ab89ebf012569cf0ee3dc6e2945be2789843",
+    "core/ios/RoomworkTests/RecoveryTests.swift": "6b342cacd5c3b60d39e989ff2c72c1448c3e0397b21d887f12fd41a3961515cf",
+    "core/ios/RoomworkUITests/PairingTests.swift": "9aa7f5322ead2bb5c3944cb988b18f5cd66d0895eaeb6fca64ee3e87f7c9309c",
+    "core/ios/Shared/Workspace.swift": "ee51d2bd8a13bdf6bc0ba965a35415c6e2e49689f58ba207bcea18e3778ccb10",
 }
-SLOT_SHA256 = "bd278e80ef6d7b822233e8086c580f98f5b3cd19452d85b1981d7997e2f5ba46"
+SLOT_SHA256 = "7f7b80446b0c19c93fc9011585ad8c254974eef03bf2d8784552de94fa1cdd74"
 
 
 TEXT_SIGNALS = {
@@ -631,7 +637,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "17",
+        "GITHUB_RUN_NUMBER": "18",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1185,7 +1191,7 @@ def native_fields(text):
 APP_STAGES = set(
     "init-hosted init-unpaired init-paired active inactive background unknown wake woke locked paired unpaired view-locked view-pair view-desk".split()
 )
-PROBE = re.compile(r"(?:^|\s)RWUI:([12]):(paired):(fixture):|(?:^|\s)RWUI:([34]):(unpaired):(fixture|foreground):")
+PROBE = re.compile(r"(?:^|\s)RWUI:([1267]):(paired):(fixture):|(?:^|\s)RWUI:([349]):(unpaired):(fixture|foreground):")
 STATES = {"unknown", "notRunning", "runningBackgroundSuspended", "runningBackground", "runningForeground"}
 
 
@@ -1224,7 +1230,7 @@ class MarkerStream:
                 stage = line.rpartition("RWAPP:")[2]
                 if stage in APP_STAGES and re.fullmatch(LOG_PREFIX + r"RWAPP:[a-z-]+", line):
                     self.records.append(stage)
-            elif re.fullmatch(LOG_PREFIX + r"RWUI:[1-4]:[A-Za-z01?:-]+", line):
+            elif re.fullmatch(LOG_PREFIX + r"RWUI:[1-4679]:[A-Za-z01?:-]+", line):
                 index = int(line.partition("RWUI:")[2][0])
                 if data := snapshot(line, index):
                     self.records.append([index, *data])
@@ -1596,6 +1602,9 @@ def observations(doc, kind, target, expected, selection):
                         "PairingTests/testEmptyWorkActions",
                         "PairingTests/testOfflinePaired",
                         "PairingTests/testSlowOfflineLockedRecovery",
+                        "PairingTests/testVisualDark",
+                        "PairingTests/testVisualLight",
+                        "PairingTests/testVisualLocked",
                     )
                 )
                 crash = "host-crash" in row["signals"] and not paired
@@ -1926,7 +1935,7 @@ def simulator_check(phone, end):
 
 def validate(work, phone, identity, end):
     expected = required_tests()
-    require(len(expected[UI]) == 5 and len(expected[HOSTED]) == 61, "XCTest identity changed")
+    require(len(expected[UI]) == 9 and len(expected[HOSTED]) == 65, "XCTest identity changed")
     config = identity[0][0]
     first = "passed"
     started = set()
@@ -1939,7 +1948,7 @@ def validate(work, phone, identity, end):
             reserve = 2 * RESULT_SECONDS + 10
             if target == UI:
                 reserve += HOSTED_FLOOR + SIMULATOR_CHECK_SECONDS + 15
-            seconds = min(360 if target == UI else 300, int(end - time.monotonic()) - reserve)
+            seconds = min(480 if target == UI else 300, int(end - time.monotonic()) - reserve)
             require(seconds >= 120, "Diagnostic deadline reached. Teardown time reserved.")
             with stage(target + "-collection", seconds):
                 started.add(target)
@@ -1964,7 +1973,7 @@ def validate(work, phone, identity, end):
             if target not in started:
                 print(f"Verdict {target}=not-run", flush=True)
     require(first == "passed", "XCTest validation failed")
-    print("Verified offline XCTest UI=5 hosted=61", flush=True)
+    print("Verified offline XCTest UI=9 hosted=65", flush=True)
 
 
 def cleanup(work):
@@ -2029,6 +2038,132 @@ def cleanup(work):
         require(state == "confirmed", "Simulator shutdown failed. Termination unconfirmed.")
 
 
+DARK_TEST = "testVisualDarkAudiencesAndLandscapeTyping"
+SCREENS = {
+    "work-light": "testVisualLightTabsAndWorkTargets",
+    "shared-dark": DARK_TEST,
+    "private-dark": DARK_TEST,
+    "typing-wide": DARK_TEST,
+    "locked-large": "testVisualLockedAtLargeType",
+    "address-large": "testVisualPairingErrorWithKeyboardAndCorrection",
+}
+
+
+def objects(doc, kind):
+    if isinstance(doc, list):
+        for child in doc:
+            yield from objects(child, kind)
+    elif isinstance(doc, dict):
+        if doc.get("_type", {}).get("_name") == kind:
+            yield doc
+        for child in doc.values():
+            yield from objects(child, kind)
+
+
+def frame_ids(items, method):
+    selected = {}
+    for item in items:
+        name = item.get("name", {}).get("_value")
+        # System activities also contain automatic screenshots. Never export those.
+        if name not in SCREENS:
+            continue
+        check(SCREENS[name] == method and name not in selected, "frame-name")
+        check(item["uniformTypeIdentifier"]["_value"] == "public.png", "frame-type")
+        payload = item["payloadRef"]["id"]["_value"]
+        check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_~+=/-]{1,255}", payload), "frame-id")
+        selected[name] = payload
+    return selected
+
+
+def frame_bytes(path, remaining):
+    check(path.name in {name + ".png" for name in SCREENS} and path.resolve() == path, "frame-path")
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 45 <= info.st_size <= remaining, "frame-size")
+    data = path.read_bytes()
+    check(
+        len(data) == info.st_size
+        and data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"),
+        "frame-format",
+    )
+    return data
+
+
+def screens(work):
+    bundle = work / (UI + ".xcresult")
+    check(bundle.resolve() == bundle and bundle.is_dir(), "frame-result")
+    raw = work / "selected"
+    raw.mkdir()
+
+    def get(*args):
+        data = capture(
+            "xcrun",
+            "xcresulttool",
+            "get",
+            "object",
+            "--legacy",
+            "--path",
+            str(bundle),
+            "--format",
+            "json",
+            *args,
+            timeout=5,
+        )
+        return json.loads(data, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+
+    # Resolve references in this UI invocation only. Never bulk-export activities.
+    (action,) = get()["actions"]["_values"]
+    plan = get("--id", action["actionResult"]["testsRef"]["id"]["_value"])
+    chosen = {}
+    seen = set()
+    for test in objects(plan, "ActionTestMetadata"):
+        ident = test["identifier"]["_value"]
+        method = ident.removeprefix("PairingTests/").removesuffix("()")
+        if method not in SCREENS.values():
+            continue
+        check(
+            ident in ("PairingTests/" + method, "PairingTests/" + method + "()") and method not in seen, "frame-owner"
+        )
+        seen.add(method)
+        summary = get("--id", test["summaryRef"]["id"]["_value"])
+        selected = frame_ids(objects(summary, "ActionTestAttachment"), method)
+        check(not chosen.keys() & selected.keys(), "frame-duplicate")
+        chosen.update(selected)
+    check(chosen and len(set(chosen.values())) == len(chosen), "frame-selection")
+    remaining = 20 * 1024 * 1024
+    images = {}
+    for name, ref in chosen.items():
+        path = raw / (name + ".png")
+        check(not path.exists() and not path.is_symlink(), "frame-existing")
+        capture(
+            "xcrun",
+            "xcresulttool",
+            "export",
+            "object",
+            "--legacy",
+            "--path",
+            str(bundle),
+            "--id",
+            ref,
+            "--type",
+            "file",
+            "--output-path",
+            str(path),
+            timeout=5,
+        )
+        images[path.name] = frame_bytes(path, remaining)
+        remaining -= len(images[path.name])
+    check({p.name for p in raw.iterdir()} == images.keys(), "frame-extra")
+    stage = work / "screens"
+    stage.mkdir()
+    for filename, data in images.items():
+        with (stage / filename).open("xb") as f:
+            f.write(data)
+        check(frame_bytes(stage / filename, len(data)) == data, "frame-copy")
+        print(f"Synthetic frame {filename} sha256={sha256(data).hexdigest()}", flush=True)
+    check({p.name for p in stage.iterdir()} == images.keys(), "frame-extra")
+
+
 def main(phase, work):
     global capture_end
     require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
@@ -2041,6 +2176,14 @@ def main(phase, work):
         and not work.is_relative_to(ROOT.parents[1]),
         "Invalid execution directory",
     )
+    if phase == "screens":
+        capture_end = time.monotonic() + 48
+        try:
+            check_inputs(work)
+            screens(work)
+        finally:
+            capture_end = None
+        return
     if phase == "cleanup":
         with stage("shutdown"):
             cleanup(work)

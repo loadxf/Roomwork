@@ -9,7 +9,7 @@ struct ProposalRows: View {
         if let issue = store.capabilityIssue { WarningLine(issue) }
         if let issue = store.proposalIssue {
             WarningLine(issue)
-            Button("Refresh Python proposals") { Task { await store.refreshProposals() } }.frame(minHeight: 44)
+            Button("Refresh Python proposals") { Task { await store.refreshProposals() } }.buttonStyle(TextAction())
         }
         if !items.isEmpty {
             Heading("Python proposals")
@@ -23,7 +23,7 @@ struct ProposalRows: View {
                         Text(verbatim: item.label).foregroundStyle(Color.ink)
                         Text(verbatim: item.id).font(.caption.monospaced()).foregroundStyle(Color.slate)
                         if item.uncertain { WarningLine("Outcome or usage unresolved. Inspect status.") }
-                    }.multilineTextAlignment(.leading).frame(minHeight: 44)
+                    }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }.accessibilityLabel(Text(verbatim: "\(project?.name ?? "Project"), \(mode), \(item.label), \(item.id)"
                     + (item.uncertain ? ", outcome or usage unresolved" : "")))
                     .accessibilityIdentifier("proposal-" + item.id)
@@ -84,7 +84,7 @@ struct ProposalView: View {
                 if item.uncertain {
                     WarningLine("Check this attempt on desktop. A local Stop can’t settle provider activity or charges. Do not resubmit.")
                 }
-                Button("Check status") { Task { await store.refresh() } }.frame(minHeight: 44)
+                Button("Check status") { Task { await store.refresh() } }.buttonStyle(TextAction())
                 if let detail, store.current(item), detail.observation == item.observation,
                    item.receiptId == detail.receipt?.receiptId {
                     Text(detail.approvedHere ? "Matched the exact review approved on this phone."
@@ -95,7 +95,7 @@ struct ProposalView: View {
                     ManifestContent(packet: detail.manifest, room: room)
                 } else if inspecting { ProgressView("Checking access and evidence…") }
                 else if store.current(item), item.known {
-                    Button("Reload original and evidence") { Task { await inspect() } }.frame(minHeight: 44)
+                    Button("Reload original and evidence") { Task { await inspect() } }.buttonStyle(TextAction())
                 } else { Text("Refresh access to inspect the original and evidence.") }
                 Heading("Activity")
                 ForEach(item.timeline.indices, id: \.self) { index in
@@ -104,7 +104,7 @@ struct ProposalView: View {
                     Speaker(name: bot?.name ?? event.actor, role: bot?.role ?? event.actor, text: event.text, time: event.createdAt)
                 }
                 if !item.uncertain && (item.state == "failed" || item.stopState == "stopped") {
-                    NavigationLink("Start a fresh private request", value: Route.newTask(item.roomId)).frame(minHeight: 44)
+                    NavigationLink("Start a fresh private request", value: Route.newTask(item.roomId)).buttonStyle(TextAction())
                     Text("A new attempt needs a new review. Codex approval stays on the local desktop.")
                 }
             } else { Text("Proposal unavailable. Check the included devices on desktop.") }

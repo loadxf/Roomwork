@@ -6,13 +6,14 @@ struct RoomsView: View {
     var body: some View {
         Page(title: "Rooms", audience: "Your projects") {
             NavigationLink(value: Route.create) { Label("Create project", systemImage: "plus") }.buttonStyle(Primary())
-            NavigationLink(value: Route.bots) { Label("Bots and roles", systemImage: "person.2") }.frame(minHeight: 44)
+            NavigationLink(value: Route.bots) { Label("Bots and roles", systemImage: "person.2") }.buttonStyle(TextAction())
             if let inbox = store.inbox {
                 let projects = inbox.rooms.filter(\.project)
                 if projects.isEmpty {
                     Heading("Start with a project")
                     Text("Give it a name and choose your Coder and Checker. Each room has its own starter copy.")
                 } else {
+                    Text("Find a project").font(.subheadline.weight(.medium)).accessibilityHidden(true)
                     TextField("Find a project", text: $search).textFieldStyle(.roundedBorder)
                     let matches = projects.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
                     if matches.isEmpty { Text("No project matches this name.") }
@@ -27,8 +28,8 @@ struct RoomsView: View {
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right").accessibilityHidden(true)
-                            }.frame(minHeight: 48)
-                        }
+                            }.frame(minHeight: 48).contentShape(Rectangle())
+                        }.accessibilityIdentifier("room-" + room.id)
                         Divider()
                     }
                 }
@@ -46,11 +47,13 @@ struct NewRoomView: View {
     var body: some View {
         Page(title: "New project", audience: "Only you and your local team") {
             Heading("Project name")
-            TextField("Name", text: $name).textFieldStyle(.roundedBorder)
+            TextField("Name", text: $name).textFieldStyle(.roundedBorder).accessibilityLabel("Project name")
             Text("Creates an isolated copy of the starter project. No live repository is connected.")
             Heading("Name the specialists")
+            Text("Coder").font(.subheadline.weight(.medium)).accessibilityHidden(true)
             TextField("Coder", text: $coder).textFieldStyle(.roundedBorder)
             Text("Proposes a patch in isolation.").foregroundStyle(Color.slate)
+            Text("Checker").font(.subheadline.weight(.medium)).accessibilityHidden(true)
             TextField("Checker", text: $checker).textFieldStyle(.roundedBorder)
             Text("Checks the exact candidate and records evidence. Leave names blank to use the role names.")
                 .foregroundStyle(Color.slate)
@@ -76,7 +79,7 @@ struct BotsView: View {
                 Text(data.runnerAvailable ? "Runner available" : "Runner offline")
                 ForEach(data.rooms.filter(\.project)) { room in
                     Divider()
-                    NavigationLink(value: Route.room(room.id)) { Heading(room.name) }.frame(minHeight: 44)
+                    NavigationLink(value: Route.room(room.id)) { Heading(room.name) }.buttonStyle(TextAction())
                     ForEach(room.bots) { bot in
                         let description = bot.role == "coder" ? "Proposes isolated changes." :
                             bot.role == "checker" ? "Runs independent checks." : "Role unavailable."
@@ -101,7 +104,7 @@ struct PersonalView: View {
                 if let personal = data.rooms.first(where: \.personal) {
                     NavigationLink(value: Route.room(personal.id)) {
                         Label("Private notes", systemImage: "note.text")
-                    }.frame(minHeight: 44)
+                    }.buttonStyle(TextAction())
                 }
                 Heading("Checklist")
                 if data.items.isEmpty { Text("Add something to remember. No reminders or messages will be sent.") }
@@ -116,7 +119,7 @@ struct PersonalView: View {
                             Image(systemName: item.done ? "checkmark.circle.fill" : "circle").accessibilityHidden(true)
                             Text(verbatim: item.text).strikethrough(item.done).foregroundStyle(Color.ink)
                                 .multilineTextAlignment(.leading)
-                        }.frame(minHeight: 44)
+                        }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("checklist-" + item.id)
                     .accessibilityLabel(Text(verbatim: item.text))
@@ -125,7 +128,7 @@ struct PersonalView: View {
                     Divider()
                 }
             }
-        }.safeAreaInset(edge: .bottom) {
+        } footer: {
             Composer(key: "checklist", prompt: "Add a private item", action: "Save to checklist") { text in
                 await store.commit { try Mutation("/private/items", ["text": text], draft: "checklist") }
             }
@@ -152,7 +155,7 @@ struct RoomView: View {
                     }.pickerStyle(.segmented)
                     NavigationLink(value: Route.newTask(id)) {
                         Label("New task via Private PM", systemImage: "lock.bubble")
-                    }.frame(minHeight: 44)
+                    }.buttonStyle(TextAction())
                     if !chat {
                         ProposalRows(roomId: id)
                         if data.objectives.isEmpty && !store.proposals.contains(where: { $0.roomId == id }) {
@@ -174,20 +177,18 @@ struct RoomView: View {
                     ForEach(entries) { entry in
                         Speaker(name: entry.name, role: entry.role, text: entry.text, time: entry.time)
                         if let goal = entry.goal {
-                            NavigationLink("Open task", value: Route.work(id, goal)).frame(minHeight: 44)
+                            NavigationLink("Open task", value: Route.work(id, goal)).buttonStyle(TextAction())
                         }
                         Divider()
                     }
                 }
             } else if store.deniedRooms.contains(id) {
                 WarningLine(Failure.denied.message)
-                Button("Check room access") { Task { await store.loadRoom(id) } }.frame(minHeight: 44)
+                Button("Check room access") { Task { await store.loadRoom(id) } }.buttonStyle(TextAction())
             } else if store.offline || room == nil {
                 Text("Room unavailable. Check your connection and refresh.")
             } else { ProgressView("Loading room…") }
-        }
-        .task(id: store.lastSync) { await store.loadRoom(id) }
-        .safeAreaInset(edge: .bottom) {
+        } footer: {
             if let room, conversation?.room == room, store.sharingIssue(room) == nil, chat || room.personal {
                 let key = "note/\(id)/\(room.audienceEpoch)"
                 Composer(key: key, prompt: room.personal ? "A private thought" : "Write a room note",
@@ -198,6 +199,7 @@ struct RoomView: View {
                 }.id(key)
             }
         }
+        .task(id: store.lastSync) { await store.loadRoom(id) }
     }
 
     private struct Entry: Identifiable {
