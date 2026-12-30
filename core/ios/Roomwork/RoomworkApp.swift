@@ -21,20 +21,6 @@ struct RoomworkApp: App {
     }()
     @Environment(\.scenePhase) private var phase
 
-    init() {
-        let tabs = UITabBarAppearance()
-        tabs.configureWithOpaqueBackground()
-        tabs.backgroundColor = UIColor(Color.forest)
-        for layout in [tabs.stackedLayoutAppearance, tabs.inlineLayoutAppearance, tabs.compactInlineLayoutAppearance] {
-            layout.normal.iconColor = UIColor(Color.ivory)
-            layout.normal.titleTextAttributes = [.foregroundColor: UIColor(Color.ivory)]
-            layout.selected.iconColor = UIColor(Color.mintInk)
-            layout.selected.titleTextAttributes = [.foregroundColor: UIColor(Color.mintInk)]
-        }
-        UITabBar.appearance().standardAppearance = tabs
-        UITabBar.appearance().scrollEdgeAppearance = tabs
-    }
-
     var body: some Scene {
         WindowGroup {
             ZStack {
@@ -65,6 +51,9 @@ struct RoomworkApp: App {
                     Label("Roomwork locked", systemImage: "lock.fill").foregroundStyle(Color.ivory).padding()
                 }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .modifier(FixtureAppearance())
+            #endif
             .onChange(of: store.notice) { _, message in
                 if phase == .active, let message {
                     UIAccessibility.post(notification: .announcement, argument: message)
@@ -106,6 +95,37 @@ struct RoomworkApp: App {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+private struct FixtureAppearance: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        let args = ProcessInfo.processInfo.arguments
+        if (PairedFixture.enabled || args.contains("-OfflinePairingFixture")) && args.contains("-VisualFixture") {
+            content.overlay(alignment: .topLeading) { FixtureTraits() }
+                .preferredColorScheme(args.contains("-FixtureDark") ? .dark : .light)
+                .dynamicTypeSize(args.contains(UIContentSizeCategory.accessibilityMedium.rawValue) ? .accessibility1 : .large)
+        } else {
+            content
+        }
+    }
+}
+
+private struct FixtureTraits: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.verticalSizeClass) private var height
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        let color = scheme == .dark ? "dark" : "light"
+        let type = size == .accessibility1 ? "ax1" : (size == .large ? "large" : "other")
+        let shape = height == .compact ? "compact" : (height == .regular ? "regular" : "other")
+        Color.clear.frame(width: 1, height: 1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("fixture-traits-\(color)-\(type)-\(shape)")
+            .accessibilityLabel("Offline display")
+            .accessibilityHidden(phase != .active)
+    }
+}
+
 private func observeOffline(_ stage: String) {
     let info = ProcessInfo.processInfo
     guard !info.arguments.contains("-VerifySimulatorLaunch") else { return }
@@ -247,48 +267,53 @@ struct LockedView: View {
         guard request == store.recoveryRequest else { return }
         await store.retryAccess(request)
         if phase == .active, !Task.isCancelled, store.locked, let message = store.notice, message == previous {
-            UIAccessibility.post(notification: .announcement, argument: message)
+            // A cancelled transport can leave the previous notice unchanged.
+            UIAccessibility.post(notification: .announcement, argument: "Still locked. Last access message. " + message)
         }
     }
 
     var body: some View {
         let request = phase == .active ? store.recoveryRequest : nil
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Roomwork").font(.title2.bold()).foregroundStyle(Color.ivory)
-                    .accessibilityAddTraits(.isHeader)
-                Label("Locked until access is confirmed", systemImage: "lock.fill")
-                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.mintInk)
-                    .accessibilityAddTraits(.isHeader)
-            }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .leading, spacing: 16) {
-                if store.accessChecked {
-                    WarningLine(store.notice ?? "Check access on desktop.")
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("access-warning")
-                    Text("If a Stop is pending, check Work on desktop. This phone can’t confirm termination while disconnected.")
-                        .accessibilityIdentifier("stop-disclaimer")
-                    Button("Check access again") {
-                        if let request { Task { await checkAccess(request) } }
-                    }.buttonStyle(Primary()).disabled(request == nil)
-                    ResetButton()
-                    Text("Checking access…")
-                        .accessibilityIdentifier("access-progress")
-                        .opacity(store.refreshing ? 1 : 0)
-                        .accessibilityHidden(!store.refreshing)
-                } else {
-                    ProgressView("Checking access…")
-                }
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                .foregroundStyle(Color.ink)
-                .background(Color.page, in: RoundedRectangle(cornerRadius: 20))
-                .padding(.horizontal, 8).padding(.bottom, 16)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Roomwork").font(.title2.bold()).foregroundStyle(Color.ivory)
+                        .accessibilityAddTraits(.isHeader)
+                    Label("Locked until access is confirmed", systemImage: "lock.fill")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(Color.mintInk)
+                        .accessibilityAddTraits(.isHeader)
+                }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.forest, ignoresSafeAreaEdges: [])
+                VStack(alignment: .leading, spacing: 16) {
+                    if store.accessChecked {
+                        WarningLine(store.notice ?? "Check access on desktop.")
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("access-warning")
+                        Text("If a Stop is pending, check Work on desktop. This phone can’t confirm termination while disconnected.")
+                            .accessibilityIdentifier("stop-disclaimer")
+                        Button("Check access again") {
+                            if let request { Task { await checkAccess(request) } }
+                        }.buttonStyle(Primary()).disabled(request == nil)
+                        ResetButton()
+                        Text("Checking access…")
+                            .accessibilityIdentifier("access-progress")
+                            .opacity(store.refreshing ? 1 : 0)
+                            .accessibilityHidden(!store.refreshing)
+                    } else {
+                        ProgressView("Checking access…")
+                    }
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(Color.ink)
+                    .background(Color.page, in: RoundedRectangle(cornerRadius: 20))
+                    .padding(.horizontal, 8).padding(.bottom, 16)
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             if let request { await checkAccess(request) }
         }
-        .background(Color.forest.ignoresSafeArea())
+        .clipped()
+        .background(Color.page.ignoresSafeArea())
     }
 }
 
@@ -298,6 +323,7 @@ struct PairView: View {
     @State private var confirmed = false
     @State private var code = ""
     @State private var invalid = false
+    @State private var validationAttempt = 0
     @FocusState private var editingAddress: Bool
     @AccessibilityFocusState private var readingHeading: Bool
     @Environment(\.scenePhase) private var phase
@@ -313,8 +339,8 @@ struct PairView: View {
                     readingHeading = reviewing
                     reader.scrollTo(reviewing ? "pair-heading" : "address-field", anchor: .top)
                 }
-                .onChange(of: invalid) { _, show in
-                    guard show, phase == .active else { return }
+                .onChange(of: validationAttempt) { _, _ in
+                    guard invalid, phase == .active else { return }
                     reader.scrollTo("validation", anchor: .center)
                     UIAccessibility.post(notification: .announcement, argument: Failure.origin.message)
                 }
@@ -382,10 +408,8 @@ struct PairView: View {
                 Button("Review address") {
                     do { _ = try Endpoint(origin); invalid = false; confirmed = true; store.notice = nil }
                     catch {
-                        if invalid, phase == .active {
-                            UIAccessibility.post(notification: .announcement, argument: Failure.origin.message)
-                        }
                         invalid = true
+                        validationAttempt += 1
                     }
                 }.buttonStyle(Primary()).disabled(origin.isEmpty)
                 Heading("What runs here")
@@ -408,7 +432,7 @@ struct RootStack<Content: View>: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink(value: Route.settings) {
-                            Label("Settings", systemImage: "gearshape").foregroundStyle(Color.mintInk)
+                            Label("Settings", systemImage: "gearshape").foregroundStyle(Color.action)
                                 .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                         }
                     }
@@ -434,25 +458,17 @@ enum DeskTab: Hashable { case work, pm, rooms, personal }
 
 struct Desk: View {
     @Environment(Workspace.self) private var store
-    @Environment(\.verticalSizeClass) private var height
-    @Environment(\.dynamicTypeSize) private var size
     @State private var selectedTab = DeskTab.work
     var body: some View {
-        VStack(spacing: 0) {
-            if height != .compact && !size.isAccessibilitySize { ConnectionBar() }
-            TabView(selection: $selectedTab) {
-                RootStack { WorkView(selectedTab: $selectedTab) }
-                    .tabItem { Label("Work", systemImage: "tray.full") }.tag(DeskTab.work)
-                RootStack { PMView() }.tabItem { Label("Private PM", systemImage: "lock.bubble") }.tag(DeskTab.pm)
-                RootStack { RoomsView() }.tabItem { Label("Rooms", systemImage: "door.left.hand.open") }.tag(DeskTab.rooms)
-                RootStack { PersonalView() }.tabItem { Label("Personal", systemImage: "checklist") }.tag(DeskTab.personal)
-            }
-            .tint(Color.mintInk)
-            .toolbarBackground(Color.forest, for: .tabBar)
-            .toolbarBackground(.visible, for: .tabBar)
-            .toolbarColorScheme(.dark, for: .tabBar)
+        TabView(selection: $selectedTab) {
+            RootStack { WorkView(selectedTab: $selectedTab) }
+                .tabItem { Label("Work", systemImage: "tray.full") }.tag(DeskTab.work)
+            RootStack { PMView() }.tabItem { Label("Private PM", systemImage: "lock.shield") }.tag(DeskTab.pm)
+            RootStack { RoomsView() }.tabItem { Label("Rooms", systemImage: "door.left.hand.open") }.tag(DeskTab.rooms)
+            RootStack { PersonalView() }.tabItem { Label("Personal", systemImage: "checklist") }.tag(DeskTab.personal)
         }
-        .background(Color.forest.ignoresSafeArea())
+        .tint(Color.action)
+        .background(Color.page.ignoresSafeArea())
         .task(id: store.lastSync) { await store.refreshProposals() }
     }
 }
@@ -503,7 +519,7 @@ struct ConnectionBar: View {
                 }.padding(.bottom, 8)
             }
         }
-        .font(.footnote.weight(.medium)).padding(.horizontal, 16).background(Color.forest)
+        .font(.footnote.weight(.medium)).padding(.horizontal, 16).background(Color.forest, ignoresSafeAreaEdges: [])
     }
 
     private var messages: some View {

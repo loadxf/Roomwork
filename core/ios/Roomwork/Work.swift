@@ -146,6 +146,7 @@ struct StopControl: View {
             Label(label, systemImage: "stop.fill")
                 .font(.headline).frame(minHeight: 44).padding(.horizontal, 12)
                 .foregroundStyle(Color.danger)
+                .background(Color.page, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.danger))
                 .contentShape(Rectangle())
         }.accessibilityLabel(Text(verbatim: "\(label) · \(target)"))
@@ -159,7 +160,7 @@ struct StopButton: View {
         if store.pending.contains(where: { $0.id == goal.id }) {
             Label("Stop pending", systemImage: "clock").foregroundStyle(Color.danger)
         } else if store.canStop(goal) {
-            let excerpt = String(decoding: goal.releasedText.utf8.prefix(80), as: UTF8.self)
+            let excerpt = String(goal.releasedText.prefix(80))
             StopControl(target: "attempt \(goal.attempt) · \(excerpt)") {
                 Task { await store.stop(goal) }
             }

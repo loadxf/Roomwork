@@ -77,17 +77,19 @@ struct Page<Content: View, Footer: View>: View {
     let title: String
     let shared: Bool
     let audience: String
+    let scrollID: String
     let content: () -> Content
     let footer: () -> Footer
     @Environment(Workspace.self) private var store
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.verticalSizeClass) private var height
 
-    init(title: String, shared: Bool = false, audience: String,
+    init(title: String, shared: Bool = false, audience: String, scrollID: String = "page",
          @ViewBuilder content: @escaping () -> Content, @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }) {
         self.title = title
         self.shared = shared
         self.audience = audience
+        self.scrollID = scrollID
         self.content = content
         self.footer = footer
     }
@@ -100,37 +102,44 @@ struct Page<Content: View, Footer: View>: View {
         .foregroundStyle(shared ? Color.forest : Color.mintInk)
         .padding(.horizontal, 16).padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shared ? Color.orangeFlag : Color.forest)
+        .background(shared ? Color.orangeFlag : Color.forest, ignoresSafeAreaEdges: [])
         .accessibilityAddTraits(.isHeader)
     }
 
     var body: some View {
         let inline = height == .compact || size.isAccessibilitySize
         VStack(alignment: .leading, spacing: 0) {
-            if !inline { audienceLine }
-            ScrollView {
-                if inline {
-                    if store.inbox != nil { ConnectionBar(inline: true) }
-                    audienceLine
-                }
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    content()
-                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                if inline { footer() }
+            if !inline {
+                if store.inbox != nil { ConnectionBar() }
+                audienceLine
             }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if inline {
+                        if store.inbox != nil { ConnectionBar(inline: true) }
+                        audienceLine
+                    }
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        content()
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    if inline { footer() }
+                }
+                .padding(.bottom, inline ? 64 : 24)
+            }
+            .accessibilityIdentifier(scrollID)
             .scrollDismissesKeyboard(.interactively)
-            .background(Color.page, in: RoundedRectangle(cornerRadius: shared ? 0 : 20))
+            .background(Color.page)
+            .clipped()
             .padding(.horizontal, shared ? 0 : 8)
             .foregroundStyle(Color.ink)
             .tint(Color.action)
             .refreshable { await store.refresh() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { if !inline { footer() } }
-        .background((shared ? Color.page : Color.forest).ignoresSafeArea())
+        .background(Color.page.ignoresSafeArea())
         .navigationTitle(Text(verbatim: title)).navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(shared ? Color.page : Color.forest, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(shared ? nil : .dark, for: .navigationBar)
+        .toolbarBackground(Color.page, for: .navigationBar, .tabBar)
+        .toolbarBackground(.visible, for: .navigationBar, .tabBar)
     }
 }
 
@@ -143,6 +152,13 @@ struct Primary: ButtonStyle {
             .foregroundStyle(onForest ? Color.forest : Color.page)
             .background(onForest ? (enabled ? Color.mintInk : Color.quietMint) : (enabled ? Color.action : Color.slate),
                         in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                if !enabled {
+                    RoundedRectangle(cornerRadius: 10).inset(by: 3)
+                        .stroke(onForest ? Color.forest : Color.page, style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
     }
@@ -195,7 +211,7 @@ struct Composer: View {
             }
             Text(verbatim: prompt).font(.subheadline.weight(.semibold))
                 .foregroundStyle(shared ? Color.ink : Color.ivory).accessibilityHidden(true)
-            TextField(prompt, text: draft, axis: .vertical)
+            TextField(prompt, text: draft, prompt: Text(verbatim: prompt).foregroundColor(Color.slate), axis: .vertical)
                 .accessibilityIdentifier("composer")
                 .accessibilityLabel(Text(verbatim: prompt)).textFieldStyle(.plain)
                 .foregroundStyle(Color.ink).tint(Color.action).padding(10)
@@ -209,6 +225,6 @@ struct Composer: View {
                 Task { await submit(text) }
             } label: { Label(action, systemImage: shared ? "door.left.hand.open" : "lock") }
                 .buttonStyle(Primary(onForest: !shared)).disabled(!store.writable || !draft.wrappedValue.sendableText)
-        }.padding(12).background(shared ? Color.page : Color.forest)
+        }.padding(12).background(shared ? Color.page : Color.forest, ignoresSafeAreaEdges: [])
     }
 }

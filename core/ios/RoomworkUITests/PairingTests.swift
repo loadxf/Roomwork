@@ -1,5 +1,14 @@
 import Foundation
 import XCTest
+import UIKit
+import ImageIO
+
+private extension CGRect {
+    var usable: Bool {
+        !isInfinite && size.width > 0 && size.height > 0 &&
+            minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite
+    }
+}
 
 private enum RevealStep {
     case ready, up, down, exhausted
@@ -13,10 +22,42 @@ private enum RevealStep {
 }
 
 final class PairingTests: XCTestCase {
+    @MainActor override func setUp() async throws {
+        try await super.setUp()
+        addTeardownBlock { @MainActor in
+            XCUIDevice.shared.orientation = .portrait
+            let app = XCUIApplication()
+            if app.state == .runningForeground { self.waitForShape(app) }
+        }
+        XCUIDevice.shared.orientation = .portrait
+    }
+
+    // Each predicate reads fresh accessibility state synchronously on the main actor.
+    @MainActor private func until(_ condition: () -> Bool) -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        repeat {
+            if condition() { return true }
+        } while ContinuousClock.now < deadline
+        return false
+    }
+
+    @MainActor private func waitForShape(_ app: XCUIApplication, wide: Bool = false) {
+        XCTAssertTrue(until {
+            guard app.state == .runningForeground else { return false }
+            let frame = app.frame
+            return frame.usable && (wide ? frame.width > frame.height : frame.height > frame.width)
+        }, "Expected simulator orientation")
+    }
+
+    @MainActor private func traits(_ app: XCUIApplication, _ expected: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "fixture-traits-" + expected).firstMatch
+    }
+
     @MainActor private func launch(extra: [String] = [], probe: Int? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-OfflinePairingFixture"] + extra
+        if probe == 9 { app.launchArguments.append("-VisualFixture") }
         app.launch()
         let foreground = app.wait(for: .runningForeground, timeout: 15)
         let stage = foreground ? "" : observe(app, probe ?? (extra.isEmpty ? 3 : 4), "unpaired:foreground")
@@ -24,20 +65,16 @@ final class PairingTests: XCTestCase {
         let found = app.staticTexts["fixture"].waitForExistence(timeout: 8)
         let report = found ? "" : observe(app, probe ?? (extra.isEmpty ? 3 : 4), "unpaired:fixture")
         XCTAssertTrue(found, report)
+        waitForShape(app)
         return app
     }
 
-    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication,
+    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication, scoped: XCUIElement? = nil,
                                    file: StaticString = #filePath, line: UInt = #line) {
-        if element.exists && element.isHittable { return }
-        let scroll = app.scrollViews.firstMatch
+        if scoped == nil && element.exists && element.isHittable { return }
+        let scroll = scoped ?? app.scrollViews.firstMatch
         XCTAssertTrue(scroll.waitForExistence(timeout: 5), file: file, line: line)
         let keyboard = app.keyboards.firstMatch
-
-        func valid(_ rect: CGRect) -> Bool {
-            !rect.isInfinite && rect.size.width > 0 && rect.size.height > 0 &&
-                rect.minX.isFinite && rect.minY.isFinite && rect.maxX.isFinite && rect.maxY.isFinite
-        }
 
         for swipes in 0...4 {
             let present = element.waitForExistence(timeout: 1)
@@ -45,12 +82,24 @@ final class PairingTests: XCTestCase {
             let window = app.frame
             let keys = keyboard.exists ? keyboard.frame : nil
             var visible = CGRect.zero
-            if valid(frame), valid(window), keys.map(valid) ?? true {
-                visible = scroll.frame.intersection(app.frame)
+            if frame.usable, window.usable, keys?.usable ?? true {
+                visible = frame.intersection(window)
                 if let keys, keys.intersects(visible) {
                     visible.size.height = max(0, keys.minY - visible.minY)
                 }
-                if !valid(visible) || !frame.contains(visible) || !window.contains(visible) ||
+                if scoped != nil {
+                    let bar = app.tabBars.firstMatch
+                    let nav = app.navigationBars.firstMatch
+                    if bar.exists && bar.frame.intersects(visible) {
+                        visible.size.height = max(0, bar.frame.minY - visible.minY)
+                    }
+                    if nav.exists && nav.frame.intersects(visible) {
+                        let top = nav.frame.maxY
+                        visible.size.height = max(0, visible.maxY - top)
+                        visible.origin.y = top
+                    }
+                }
+                if !visible.usable || !frame.contains(visible) || !window.contains(visible) ||
                     visible.width < 44 || visible.height < 44 {
                     visible = .zero
                 }
@@ -64,12 +113,14 @@ final class PairingTests: XCTestCase {
             }
 
             switch RevealStep.next(frame: present ? element.frame : nil, viewport: visible,
-                                   hittable: present && element.isHittable, swipes: swipes) {
+                                   hittable: present && element.isHittable && (scoped == nil || visible.contains(element.frame)),
+                                   swipes: swipes) {
             case .ready: return
             case .up: point(0.72).press(forDuration: 0.05, thenDragTo: point(0.27))
             case .down: point(0.27).press(forDuration: 0.05, thenDragTo: point(0.72))
             case .exhausted:
-                XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 2), file: file, line: line)
+                XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 2)
+                              && (scoped == nil || visible.contains(element.frame)), file: file, line: line)
                 return
             }
         }
@@ -142,6 +193,8 @@ final class PairingTests: XCTestCase {
          "created_at":"","updated_at":"","revision":4,"can_stop":true,"timeline":[],"receipt_id":null}]}
         """#
         if light { app.launchArguments[2] = "Light" }
+        if probe != nil { app.launchArguments.append("-VisualFixture") }
+        if !light { app.launchArguments.append("-FixtureDark") }
         app.launchEnvironment["FIXTURE_ROOM"] = #"""
         {"room":{"room_id":"room_demo","visibility":"solo","name":"Demo Python","template":"starter","audience_epoch":1,
                  "bots":[{"bot_id":"bot_one","role":"coder","name":"Coder"},{"bot_id":"bot_two","role":"checker","name":"Checker"}]},
@@ -155,6 +208,7 @@ final class PairingTests: XCTestCase {
         let found = app.staticTexts["Offline paired fixture"].waitForExistence(timeout: 15)
         let report = found ? "" : observe(app, probe ?? (emptyWork ? 1 : 2), "paired:fixture")
         XCTAssertTrue(found, report)
+        waitForShape(app)
         return app
     }
 
@@ -235,20 +289,87 @@ final class PairingTests: XCTestCase {
 
     @MainActor private func captureScreen(_ name: String, app: XCUIApplication, showing element: XCUIElement,
                                           file: StaticString = #filePath, line: UInt = #line) {
-        guard app.state == .runningForeground, element.exists, element.isHittable,
-              app.frame.intersects(element.frame), !app.alerts.firstMatch.exists,
-              app.state == .runningForeground else {
-            XCTFail("Expected foreground fixture view", file: file, line: line)
-            return
+        #if targetEnvironment(simulator)
+        let wide = name.hasSuffix("-wide")
+        let dark = name.hasSuffix("-dark") || name == "typing-wide"
+        let expected = (dark ? "dark-" : "light-") + (name.hasSuffix("-large") ? "ax1-" : "large-")
+            + (wide ? "compact" : "regular")
+        let marker = traits(app, expected)
+        let window = app.windows.element(boundBy: 0)
+        let frame = app.frame
+        let display = UIScreen.main.bounds.size
+
+        @MainActor func owned() -> Bool {
+            guard app.state == .runningForeground, marker.exists, app.windows.count == 1,
+                  app.alerts.count == 0, app.sheets.count == 0, app.secureTextFields.count == 0,
+                  frame.usable, frame.origin == .zero, frame == app.frame, window.frame == app.frame,
+                  min(display.width, display.height) == min(frame.width, frame.height),
+                  max(display.width, display.height) == max(frame.width, frame.height),
+                  wide == (frame.width > frame.height), element.exists else { return false }
+            if name == "typing-wide" || name == "address-large" {
+                let input = name == "typing-wide" ? element : app.textFields["origin"]
+                guard app.keyboards.count == 1, input.value as? String == (name == "typing-wide" ? "Test" : "demo"),
+                      !app.keyboards.buttons["AutoFill"].exists else { return false }
+            } else if app.keyboards.count != 0 { return false }
+            return (name == "typing-wide" || (element.isHittable && frame.intersects(element.frame)))
+                && app.state == .runningForeground
         }
-        let attachment = XCTAttachment(data: app.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
-        guard app.state == .runningForeground else {
-            XCTFail("Fixture lost foreground", file: file, line: line)
-            return
+
+        func missing(_ reason: String) {
+            // Preserve subsequent interaction and geometry checks in this case.
+            addTeardownBlock {
+                self.continueAfterFailure = true
+                XCTFail("Synthetic frame unavailable: " + name + " " + reason, file: file, line: line)
+            }
         }
+        guard marker.waitForExistence(timeout: 5) else { return missing("traits") }
+        guard owned() else { return missing("ownership") }
+        let image = XCUIScreen.main.screenshot().image
+        guard owned(), let raw = image.cgImage else { return missing("ownership") }
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let scale = (pixels.width / frame.width).rounded()
+        guard scale == 2 || scale == 3, pixels.width == frame.width * scale, pixels.height == frame.height * scale,
+              raw.width * raw.height == Int(pixels.width * pixels.height) else { return missing("extent") }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        let upright = UIGraphicsImageRenderer(size: pixels, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: pixels))
+        }
+        let encoded = NSMutableData()
+        guard let bitmap = upright.cgImage, populated(bitmap, dark: dark),
+              let output = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil)
+        else { return missing("pixels") }
+        CGImageDestinationAddImage(output, bitmap, nil)
+        guard CGImageDestinationFinalize(output) else { return missing("encoding") }
+        let data = encoded as Data
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+        #else
+        XCTFail("Simulator required", file: file, line: line)
+        #endif
+    }
+
+    private func populated(_ image: CGImage, dark: Bool) -> Bool {
+        // Sample both halves of each axis. A rotated crop can leave an entire band black.
+        var rgba = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        return rgba.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: 64, height: 64, bitsPerComponent: 8,
+                                          bytesPerRow: 256, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+            var empty = [0, 0, 0, 0]
+            var bright = 0
+            for i in 0..<4096 {
+                let light = Int(buffer[i * 4]) + Int(buffer[i * 4 + 1]) + Int(buffer[i * 4 + 2])
+                if light < 24 { empty[(i / 2048) * 2 + (i % 64) / 32] += 1 }
+                if light > 630 { bright += 1 }
+            }
+            return empty.allSatisfy { $0 < 280 } && (dark ? bright < 900 : bright > 900)
+        }
     }
 
     @MainActor private func checkTarget(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
@@ -257,7 +378,60 @@ final class PairingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(element.frame.height, 44, file: file, line: line)
     }
 
-    @MainActor func testVisualDarkAudiencesAndLandscapeTyping() {
+    private struct Layout: Equatable {
+        let app: CGRect
+        let page: CGRect
+        let field: CGRect
+        let keys: CGRect
+        let tab: CGRect?
+        let nav: CGRect?
+
+        var viewport: CGRect {
+            var area = page.intersection(app)
+            guard area.usable else { return .zero }
+            if let nav, nav.intersects(area) {
+                let top = max(area.minY, nav.maxY)
+                area.size.height = max(0, area.maxY - top)
+                area.origin.y = top
+            }
+            var bottom = min(area.maxY, keys.minY)
+            if let tab, tab.intersects(area) { bottom = min(bottom, tab.minY) }
+            area.size.height = max(0, bottom - area.minY)
+            return area
+        }
+
+        func report(_ step: Int) {
+            let coordinates = [app, page, field, keys, viewport].flatMap { [$0.minX, $0.minY, $0.width, $0.height] }
+            guard coordinates.allSatisfy({ $0.isFinite && abs($0) <= 4096 }) else { return }
+            let values = coordinates.map { String(Int($0.rounded())) }.joined(separator: ",")
+            NSLog("%@", "RWRECT:6:\(step):" + values)
+        }
+    }
+
+    @MainActor private func settled(_ app: XCUIApplication, _ scroll: XCUIElement, _ field: XCUIElement,
+                                     step: Int) -> Layout? {
+        let keyboard = app.keyboards.firstMatch
+        let bar = app.tabBars.firstMatch
+        let navigation = app.navigationBars.firstMatch
+        @MainActor func snapshot() -> Layout? {
+            guard keyboard.exists, field.exists, scroll.exists else { return nil }
+            let sample = Layout(app: app.frame, page: scroll.frame, field: field.frame, keys: keyboard.frame,
+                                tab: bar.exists ? bar.frame : nil, nav: navigation.exists ? navigation.frame : nil)
+            guard [sample.app, sample.page, sample.field, sample.keys].allSatisfy(\.usable),
+                  sample.app.width > sample.app.height, sample.app.intersects(sample.keys) else { return nil }
+            return sample
+        }
+        var previous: Layout?
+        let stable = until {
+            guard let sample = snapshot() else { previous = nil; return false }
+            defer { previous = sample }
+            return previous == sample
+        }
+        previous?.report(step)
+        return stable ? previous : nil
+    }
+
+    @MainActor func testVisualDarkAudiencesAndLandscapeTyping() throws {
         let app = paired(probe: 6)
         app.tabBars.buttons["Rooms"].tap()
         let room = app.buttons["room-room_demo"]
@@ -269,31 +443,49 @@ final class PairingTests: XCTestCase {
         captureScreen("shared-dark", app: app, showing: shared)
 
         app.tabBars.buttons["Private PM"].tap()
-        let field = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
-        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let portrait = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
+        XCTAssertTrue(portrait.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(app.tabBars.buttons["Private PM"].isSelected)
-        captureScreen("private-dark", app: app, showing: field)
+        captureScreen("private-dark", app: app, showing: portrait)
 
-        let old = XCUIDevice.shared.orientation
-        defer { XCUIDevice.shared.orientation = old }
         XCUIDevice.shared.orientation = .landscapeLeft
-        XCTAssertGreaterThan(app.frame.width, app.frame.height)
-        reveal(field, in: app)
+        waitForShape(app, wide: true)
+        XCTAssertTrue(traits(app, "dark-large-compact").waitForExistence(timeout: 5))
+        let pages = app.scrollViews.matching(identifier: "pm-page")
+        XCTAssertTrue(until { pages.count == 1 })
+        let scroll = pages.element
+        let fields = scroll.descendants(matching: .any).matching(identifier: "composer")
+        let buttons = scroll.buttons.matching(identifier: "Send to PM")
+        XCTAssertTrue(until { fields.count == 1 && buttons.count == 1 })
+        let field = fields.element
+        reveal(field, in: app, scoped: scroll)
         field.tap()
         field.typeText("Test")
         let keys = app.keyboards.firstMatch
         XCTAssertTrue(keys.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, "Test")
-        let scroll = app.scrollViews.firstMatch
-        let visible = scroll.frame.intersection(app.frame)
-        XCTAssertGreaterThanOrEqual(min(visible.maxY, keys.frame.minY) - visible.minY, 44)
-        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        XCTAssertFalse(field.frame.intersection(visible).isEmpty)
-        XCTAssertLessThan(field.frame.minY, keys.frame.minY)
+        let typing = settled(app, scroll, field, step: 1)
         captureScreen("typing-wide", app: app, showing: field)
-        let send = app.buttons["Send to PM"]
-        reveal(send, in: app)
+        let layout = try XCTUnwrap(typing)
+        XCTAssertTrue(keys.exists && layout.keys == keys.frame && layout.field == field.frame
+                      && layout.page == scroll.frame && layout.app == app.frame)
+        let viewport = layout.viewport
+        XCTAssertTrue(layout.app.contains(viewport) && layout.page.contains(viewport))
+        XCTAssertGreaterThanOrEqual(viewport.width, 44)
+        XCTAssertGreaterThanOrEqual(viewport.height, 44)
+        XCTAssertTrue(viewport.contains(layout.field))
+        XCTAssertLessThanOrEqual(layout.field.maxY, layout.keys.minY)
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(field.value as? String == "Test")
+        let send = buttons.element
+        reveal(send, in: app, scoped: scroll)
         checkTarget(send)
+        XCTAssertTrue(send.isEnabled)
+        let action = try XCTUnwrap(settled(app, scroll, send, step: 2))
+        XCTAssertGreaterThanOrEqual(action.field.width, 44)
+        XCTAssertGreaterThanOrEqual(action.field.height, 44)
+        XCTAssertTrue(action.viewport.contains(action.field))
+        XCTAssertLessThanOrEqual(action.field.maxY, action.keys.minY)
+        XCTAssertTrue(send.isHittable && keys.exists)
     }
 
     @MainActor func testVisualLightTabsAndWorkTargets() {
@@ -306,17 +498,43 @@ final class PairingTests: XCTestCase {
             XCTAssertTrue(app.tabBars.buttons[name].isHittable)
         }
         XCTAssertTrue(app.tabBars.buttons["Work"].isSelected)
-        captureScreen("work-light", app: app, showing: proposal)
+        let stop = app.buttons["Stop · proposal pr_demo, revision 4"]
+        let work = app.scrollViews.matching(identifier: "page").element
+        reveal(stop, in: app, scoped: work)
+        checkTarget(stop)
+        captureScreen("work-light", app: app, showing: stop)
+        XCTAssertEqual(app.tabBars.buttons.allElementsBoundByIndex.map(\.label), ["Work", "Private PM", "Rooms", "Personal"])
+        app.tabBars.buttons["Rooms"].tap()
+        let room = app.buttons["room-room_demo"]
+        checkTarget(room)
+        room.tap()
+        let shared = app.buttons["New task via Private PM"]
+        checkTarget(shared)
+        XCTAssertTrue(app.navigationBars["Demo Python"].exists)
+        captureScreen("shared-light", app: app, showing: shared)
+        app.tabBars.buttons["Private PM"].tap()
+        let field = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Private PM"].isSelected)
+        captureScreen("private-light", app: app, showing: field)
         app.tabBars.buttons["Personal"].tap()
         checkTarget(app.buttons["checklist-itm_one"])
+        app.tabBars.buttons["Work"].tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForShape(app, wide: true)
+        XCTAssertTrue(traits(app, "light-large-compact").waitForExistence(timeout: 5))
+        reveal(stop, in: app, scoped: work)
+        checkTarget(stop)
+        captureScreen("work-wide", app: app, showing: stop)
     }
 
     @MainActor func testVisualLockedAtLargeType() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-OfflinePairedFixture", "-SlowOfflineRecovery",
-                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityMedium"]
+        app.launchArguments = ["-OfflinePairedFixture", "-SlowOfflineRecovery", "-VisualFixture",
+                               "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityMedium.rawValue]
         app.launch()
+        waitForShape(app)
         let warning = app.descendants(matching: .any)["access-warning"]
         XCTAssertTrue(warning.wait(for: \.isHittable, toEqual: true, timeout: 15))
         XCTAssertTrue(warning.label.contains("Host unreachable"))
@@ -328,7 +546,7 @@ final class PairingTests: XCTestCase {
     }
 
     @MainActor func testVisualPairingErrorWithKeyboardAndCorrection() {
-        let app = launch(extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityMedium"], probe: 9)
+        let app = launch(extra: ["-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityMedium.rawValue], probe: 9)
         let origin = app.textFields["origin"]
         reveal(origin, in: app)
         origin.tap()
@@ -345,6 +563,10 @@ final class PairingTests: XCTestCase {
         XCTAssertLessThan(error.frame.midY, keyboard.frame.minY)
         XCTAssertFalse(app.secureTextFields["invitation"].exists)
         captureScreen("address-large", app: app, showing: error)
+        reveal(review, in: app)
+        review.tap()
+        XCTAssertTrue(error.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertLessThanOrEqual(error.frame.maxY, keyboard.frame.minY)
         reveal(origin, in: app)
         origin.tap()
         origin.typeText("x")

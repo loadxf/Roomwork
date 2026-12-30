@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -46,24 +47,21 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "aac320e1305bc12ff8481ed0aae756391c7bd341"
-PARENT_MANIFEST = "cd5ecbae7dba8a6fcebce3570238584b315a43c80551db30fca8bd97e9defcb9"
+PARENT = "c42f9f52835cbb5841d30dd323b20187917ad50b"
+PARENT_MANIFEST = "edc4305e6762103123823ddcb7e75872ac4b0c765e8e8d21bf08a6df901600c8"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "2409fe98c723abff14b7cd2539d4135e0695fa987c5c6a20a300b74df7e6f265",
-    "core/ios/CI/apple.py": "625dc8aa50c661d55da45742cb6aa94645f497acfd317ff4e91fb243f020bf64",
-    "core/ios/Roomwork/Design.swift": "ab92f08a6b149c25c9c615b6d4407b36cef5032f7b9319980318815665c5fceb",
-    "core/ios/Roomwork/Handoff.swift": "b8bc73fee231704621eadece006084ea4841d7f47cd65db07ef182a35ff7ac92",
-    "core/ios/Roomwork/ProposalView.swift": "406bc8b13619c66314094177f79f6017c722139a7bb244b09bd54b3b3d86cd31",
-    "core/ios/Roomwork/PythonReview.swift": "f52fcdc390f3aa96799f43787c5109e8e7a7a2508fdb1427187696fac2de7631",
-    "core/ios/Roomwork/Rooms.swift": "f166b302758a8bb14399d2b9833476621262981b06417e73b82dbcf28ccc7e65",
-    "core/ios/Roomwork/RoomworkApp.swift": "fb11ff641330ceb405f7ad6aa5e36e03af09ac1456eaea9bc59c5297de25891a",
-    "core/ios/Roomwork/Work.swift": "f60e489390961f8cd7f1404c52b3ab89ebf012569cf0ee3dc6e2945be2789843",
-    "core/ios/RoomworkTests/RecoveryTests.swift": "6b342cacd5c3b60d39e989ff2c72c1448c3e0397b21d887f12fd41a3961515cf",
-    "core/ios/RoomworkUITests/PairingTests.swift": "9aa7f5322ead2bb5c3944cb988b18f5cd66d0895eaeb6fca64ee3e87f7c9309c",
-    "core/ios/Shared/Workspace.swift": "ee51d2bd8a13bdf6bc0ba965a35415c6e2e49689f58ba207bcea18e3778ccb10",
+    ".github/workflows/roomwork-ios.yml": "c0568ad653f028ab69cb96b9966f04bfada04188ca4da50e2bf8909bf6a0d8a4",
+    "core/ios/CI/apple.py": "c2587759b0fb3c1babc8b58ccf9dbb749b42eea2de470c4dc921a31138f48d98",
+    "core/ios/Roomwork/Design.swift": "681d69aa4e984204248e8ca96c9b51a7592889d3e564b14283da8c943b6fe64c",
+    "core/ios/Roomwork/Handoff.swift": "ef80bf65a87d637d22c73c9404ef10a54e05de1b5c35f9ff8d71eb009a812e19",
+    "core/ios/Roomwork/Rooms.swift": "c47c6fe9ea77acb3cb06703da9e58c56e3131ee410daa20d907133ffba5f13e4",
+    "core/ios/Roomwork/RoomworkApp.swift": "debe511da9379b4ce39ed84e71d90b8303cf1bee4a9b4f35fb2a7ff3efc84dcf",
+    "core/ios/Roomwork/Work.swift": "a93ddce1b81b124b5b54860fc9a681824b3ddebfd3dc0732104923a05c1ea171",
+    "core/ios/RoomworkTests/RecoveryTests.swift": "80f2528744ec0e2788a087da53c7f30da61ebf33c8a481a420c5ee4cfd249949",
+    "core/ios/RoomworkUITests/PairingTests.swift": "2fdd4870fc7ae5b0ded3e0cad713c40fbf65414d242926fe022ae0292112be4c",
 }
-SLOT_SHA256 = "7f7b80446b0c19c93fc9011585ad8c254974eef03bf2d8784552de94fa1cdd74"
+SLOT_SHA256 = "eaa3011c15a8157ab73fae6425f505c6effd18b553e46806ee7cb06a9b05e423"
 
 
 TEXT_SIGNALS = {
@@ -578,6 +576,10 @@ def run_xcode(work, name, command, deadline, expected=()):
                 flush=True,
             )
         run.stdout.close()
+        if markers and name == UI:
+            for step, rects in markers.rectangles.items():
+                if rects is not None:
+                    evidence(UI, "stream", "", index=6, step=step, rects=rects)
         if markers and markers.records:
             evidence(name, "stream", "", markers=markers.records)
     if run.returncode:
@@ -637,7 +639,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "18",
+        "GITHUB_RUN_NUMBER": "19",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1215,6 +1217,7 @@ class MarkerStream:
     def __init__(self, target):
         self.target = target
         self.records = []
+        self.rectangles = {}
         self.pending = b""
 
     def feed(self, block):
@@ -1230,6 +1233,11 @@ class MarkerStream:
                 stage = line.rpartition("RWAPP:")[2]
                 if stage in APP_STAGES and re.fullmatch(LOG_PREFIX + r"RWAPP:[a-z-]+", line):
                     self.records.append(stage)
+            elif re.fullmatch(LOG_PREFIX + r"RWRECT:6:[12]:-?[0-9]{1,4}(?:,-?[0-9]{1,4}){19}", line):
+                step, values = line.split("RWRECT:6:")[1].split(":")
+                rects = [int(x) for x in values.split(",")]
+                if all((-4096 if i % 4 < 2 else 0) <= n <= 4096 for i, n in enumerate(rects)):
+                    self.rectangles[int(step)] = rects if int(step) not in self.rectangles else None
             elif re.fullmatch(LOG_PREFIX + r"RWUI:[1-4679]:[A-Za-z01?:-]+", line):
                 index = int(line.partition("RWUI:")[2][0])
                 if data := snapshot(line, index):
@@ -1933,9 +1941,18 @@ def simulator_check(phone, end):
         require(end - time.monotonic() >= HOSTED_FLOOR, "Diagnostic deadline reached. Teardown time reserved.")
 
 
+def target_seconds(target, left):
+    reserve = 2 * RESULT_SECONDS + 10
+    if target == UI:
+        reserve += HOSTED_FLOOR + SIMULATOR_CHECK_SECONDS + 15
+        # Only unused build time can extend visual coverage.
+        return min(480 + min(180, max(0, left - TEST_SECONDS)), left - reserve)
+    return min(300, left - reserve)
+
+
 def validate(work, phone, identity, end):
     expected = required_tests()
-    require(len(expected[UI]) == 9 and len(expected[HOSTED]) == 65, "XCTest identity changed")
+    require(len(expected[UI]) == 9 and len(expected[HOSTED]) == 66, "XCTest identity changed")
     config = identity[0][0]
     first = "passed"
     started = set()
@@ -1945,10 +1962,7 @@ def validate(work, phone, identity, end):
                 product_identity(work) == identity and (work / "destination").read_text() == phone,
                 "XCTest identity changed",
             )
-            reserve = 2 * RESULT_SECONDS + 10
-            if target == UI:
-                reserve += HOSTED_FLOOR + SIMULATOR_CHECK_SECONDS + 15
-            seconds = min(480 if target == UI else 300, int(end - time.monotonic()) - reserve)
+            seconds = target_seconds(target, int(end - time.monotonic()))
             require(seconds >= 120, "Diagnostic deadline reached. Teardown time reserved.")
             with stage(target + "-collection", seconds):
                 started.add(target)
@@ -1973,7 +1987,7 @@ def validate(work, phone, identity, end):
             if target not in started:
                 print(f"Verdict {target}=not-run", flush=True)
     require(first == "passed", "XCTest validation failed")
-    print("Verified offline XCTest UI=9 hosted=65", flush=True)
+    print("Verified offline XCTest UI=9 hosted=66", flush=True)
 
 
 def cleanup(work):
@@ -2039,8 +2053,12 @@ def cleanup(work):
 
 
 DARK_TEST = "testVisualDarkAudiencesAndLandscapeTyping"
+LIGHT_TEST = "testVisualLightTabsAndWorkTargets"
 SCREENS = {
-    "work-light": "testVisualLightTabsAndWorkTargets",
+    "work-light": LIGHT_TEST,
+    "work-wide": LIGHT_TEST,
+    "shared-light": LIGHT_TEST,
+    "private-light": LIGHT_TEST,
     "shared-dark": DARK_TEST,
     "private-dark": DARK_TEST,
     "typing-wide": DARK_TEST,
@@ -2086,6 +2104,31 @@ def frame_bytes(path, remaining):
         and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"),
         "frame-format",
     )
+    width, height = (int.from_bytes(data[i : i + 4], "big") for i in (16, 20))
+    short, long = sorted((width, height))
+    check(
+        640 <= short <= 1600 and 1.6 <= long / short <= 2.4 and (width > height) == path.stem.endswith("-wide"),
+        "frame-extent",
+    )
+    offset = 8
+    pixels = False
+    while offset < len(data):
+        size = int.from_bytes(data[offset : offset + 4], "big")
+        kind = data[offset + 4 : offset + 8]
+        end = offset + 12 + size
+        check(
+            end <= len(data) and zlib.crc32(data[offset + 4 : end - 4]) == int.from_bytes(data[end - 4 : end], "big"),
+            "frame-crc",
+        )
+        check(
+            kind in {b"IHDR", b"IDAT", b"IEND", b"iCCP", b"sRGB", b"gAMA", b"cHRM", b"pHYs", b"cICP"}
+            and (kind == b"IHDR") == (offset == 8)
+            and (kind == b"IEND") == (end == len(data)),
+            "frame-chunk",
+        )
+        pixels |= kind == b"IDAT" and size > 0
+        offset = end
+    check(pixels, "frame-empty")
     return data
 
 
@@ -2130,6 +2173,7 @@ def screens(work):
         check(not chosen.keys() & selected.keys(), "frame-duplicate")
         chosen.update(selected)
     check(chosen and len(set(chosen.values())) == len(chosen), "frame-selection")
+    print(f"Synthetic selected={len(chosen)} missing={len(SCREENS) - len(chosen)}", flush=True)
     remaining = 20 * 1024 * 1024
     images = {}
     for name, ref in chosen.items():

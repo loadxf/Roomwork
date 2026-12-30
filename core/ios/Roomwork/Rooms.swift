@@ -154,7 +154,7 @@ struct RoomView: View {
                         Text("Chat").tag(true)
                     }.pickerStyle(.segmented)
                     NavigationLink(value: Route.newTask(id)) {
-                        Label("New task via Private PM", systemImage: "lock.bubble")
+                        Label("New task via Private PM", systemImage: "lock.shield")
                     }.buttonStyle(TextAction())
                     if !chat {
                         ProposalRows(roomId: id)

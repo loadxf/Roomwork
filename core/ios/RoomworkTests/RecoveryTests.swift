@@ -977,6 +977,13 @@ final class RecoveryTests: XCTestCase {
                     await store.wake()
                     XCTAssertEqual(store.pending.count, queued ? 1 : 0)
                     let before = script.requests.count
+                    if queued {
+                        XCTAssertFalse(store.busy)
+                        await store.revoke()
+                        XCTAssertEqual(script.requests.count, before)
+                        XCTAssertEqual(store.pending.first?.command.id, stop.id)
+                        XCTAssertNotNil(vault.state)
+                    }
                     if path != "unauthorized" { clock = expiry }
                     switch path {
                     case "room":
@@ -1003,6 +1010,16 @@ final class RecoveryTests: XCTestCase {
             }
         }
     }
+
+    #if canImport(UIKit)
+    @MainActor func testWorkspaceVisualSymbolsResolve() {
+        XCTAssertNotNil(UIImage(systemName: "lock.shield"))
+        XCTAssertNotNil(UIImage(systemName: "lock.shield.fill"))
+        for symbol in ["tray.full", "door.left.hand.open", "checklist", "lock.fill", "person.2.fill", "stop.fill"] {
+            XCTAssertNotNil(UIImage(systemName: symbol), symbol)
+        }
+    }
+    #endif
 }
 
 private actor HeldSnapshot: Transport {

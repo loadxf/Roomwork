@@ -4,7 +4,7 @@ struct PMView: View {
     @Environment(Workspace.self) private var store
     @State private var thought = false
     var body: some View {
-        Page(title: "Private PM", audience: "Private to you and PM") {
+        Page(title: "Private PM", audience: "Private to you and PM", scrollID: "pm-page") {
             HStack {
                 PMMark()
                 Text("PM coordinates. You choose what leaves this conversation.").font(.subheadline)
@@ -44,7 +44,7 @@ struct IntakeLink: View {
         if item.open {
             NavigationLink(value: Route.intake(item.id)) {
                 Label(item.route == "ambiguous" ? "Several rooms match. Choose privately." : "Review what to share",
-                      systemImage: "lock.bubble")
+                      systemImage: "lock.shield")
             }.buttonStyle(TextAction())
         } else if item.route == "released", let room = item.roomId, let goal = item.objectiveId {
             NavigationLink("Open released task", value: Route.work(room, goal)).buttonStyle(TextAction())
@@ -67,7 +67,7 @@ struct TaskIntake: View {
         } else {
             let room = store.inbox?.rooms.first { $0.id == roomId }
             let key = "task/\(roomId)"
-            Page(title: "New task", audience: "Private to you and PM") {
+            Page(title: "New task", audience: "Private to you and PM", scrollID: "pm-page") {
                 Heading("Draft for \(room?.name ?? "this project")")
                 Text("First send your request privately. Then choose the exact lines to share. Include constraints and keep personal details on separate lines.")
                 Text("This starts a separate request. It won’t change an existing task.")
