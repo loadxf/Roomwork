@@ -200,8 +200,15 @@ private struct UnpairedFixture: Vault, Transport {
 struct LockedView: View {
     @Environment(Workspace.self) private var store
     var body: some View {
-        NavigationStack {
-            Page(title: "Roomwork", audience: "Locked until access is confirmed") {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Roomwork").font(.title2.bold()).foregroundStyle(Color.ivory)
+                    .accessibilityAddTraits(.isHeader)
+                Label("Locked until access is confirmed", systemImage: "lock.fill")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.mintInk)
+                    .accessibilityAddTraits(.isHeader)
+            }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 16) {
                 if store.refreshing || store.notice == nil {
                     ProgressView("Checking access…")
                 } else {
@@ -210,8 +217,14 @@ struct LockedView: View {
                     Button("Check access again") { Task { await store.wake() } }.buttonStyle(Primary())
                     ResetButton()
                 }
-            }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(Color.ink)
+                .background(Color.page, in: RoundedRectangle(cornerRadius: 20))
+                .padding(.horizontal, 8)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await store.refresh() }
+        .background(Color.forest.ignoresSafeArea())
     }
 }
 
