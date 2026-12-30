@@ -1,11 +1,14 @@
 """Observe one offline startup on a disposable Apple silicon simulator."""
 
+import errno
 import json
 import os
 import platform
 import plistlib
 import re
 import select
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -42,14 +45,14 @@ POST_INVENTORY_SECONDS = 30 + 30 + 180 + LAUNCH_SECONDS
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "755000585ff86c0e001ea1b966a3497c9e25bfe4"
-PARENT_MANIFEST = "a82e7040791811fe18e3ac86c1f01bfac474decbbc602f2e89b031bac540068c"
+PARENT = "a31468fa640024050d0af343fbef668fbbaccf62"
+PARENT_MANIFEST = "98397bf1fcc22aef677ec407dbbb43cd6ea4068bfbcfff34fded0e2b827e5452"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "b22d730b334240ca416ffaf23c7061f24c0948b41e4919707b8d8097fa6f9e30",
-    "core/ios/CI/apple.py": "53899e95f42b17575b0abb90398b75c55b64725178d10331e4996762023a7736",
+    ".github/workflows/roomwork-ios.yml": "23411aecf1f384aa1e79defdbfcde5f608963109c0acc2419e1ff52338f0b449",
+    "core/ios/CI/apple.py": "aa13a9d6a160d6d3e18b64ac47735fdabc3977b313e93fc4954c8a84f88b93ac",
 }
-SLOT_SHA256 = "e4b67ed90904fff69cb923a32218b51b3ec48f2359c5996000d8b5c604151664"
+SLOT_SHA256 = "dbf115ff45d949c7e11ff3679751fb0db317dc08ca8c16d3d5c8eac4059f8557"
 
 
 TEXT_SIGNALS = {
@@ -75,6 +78,14 @@ TEXT_SIGNALS = {
 }
 
 FAILURE_REASONS = {
+    "Startup precondition": "startup-precondition",
+    "Suspension unavailable": "suspension-unavailable",
+    "Installed identity mismatch": "installed-image",
+    "Startup client failed": "startup-client",
+    "Ambiguous launch response": "launch-ambiguous",
+    "Debugger startup incomplete": "debugger",
+    "Debugger deadline": "debugger-timeout",
+    "Startup timeout": "startup-timeout",
     "Wrong revision": "revision",
     "Wrong parent": "parent",
     "Unexpected inherited README": "readme",
@@ -95,7 +106,7 @@ FAILURE_REASONS = {
     "Insufficient time for a complete pairing observation": "pairing-budget",
     "Diagnostic deadline reached. Teardown time reserved.": "deadline",
     "Build deadline exceeded": "build-timeout",
-    "Offline pairing unconfirmed. Console did not stay alive or the marker was not stable": "pairing",
+    "Offline pairing unconfirmed. Monitor did not stay alive or the marker was not stable": "pairing",
     "Missing simulator data container": "container",
     "Simulator setup exhausted the pairing reserve": "setup-budget",
     "Simulator signature is not identity-free ad hoc": "signature",
@@ -223,14 +234,7 @@ def capture(*args, timeout=30):
     label = args[1] if args[0] == "xcrun" else args[0]
     operation = args[2] if label == "simctl" else label
     try:
-        result = subprocess.run(
-            ["/usr/bin/" + args[0], *args[1:]],
-            check=False,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
+        result = bounded_run(["/usr/bin/" + args[0], *args[1:]], timeout=timeout)
     except subprocess.TimeoutExpired:
         raise CommandTimeout(f"{label} timed out after {timeout}s", operation=operation, limit=timeout) from None
     if result.returncode:
@@ -596,7 +600,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "9",
+        "GITHUB_RUN_NUMBER": "10",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -823,6 +827,8 @@ def verify_debug(bundle, links):
 
 
 def launch_marker(marker):
+    if marker.is_symlink():
+        return "invalid"
     if not marker.is_file():
         return "absent"
     with marker.open("rb") as source:
@@ -830,12 +836,14 @@ def launch_marker(marker):
 
 
 def launch_observation(process, marker, ready_checks, tick):
-    # This child is the console client. Its exit status cannot establish the app's PID or cause of death.
+    # Monitor failure and app exit are independent outcomes.
     code = process.poll()
     if code is None:
         state = "running"
     elif code < 0:
         state = "signal"
+    elif isinstance(process, DebugMonitor):
+        state = "not-running"
     else:
         state = "exit-zero" if code == 0 else "exit-nonzero"
     try:
@@ -843,7 +851,7 @@ def launch_observation(process, marker, ready_checks, tick):
     except OSError:
         snapshot = "unreadable"
     print(
-        f"Launch observation console={state} marker={snapshot} ready_checks={ready_checks} "
+        f"Launch observation monitor={state} marker={snapshot} ready_checks={ready_checks} "
         f"wait={time.monotonic() - tick:.1f}s",
         flush=True,
     )
@@ -1030,26 +1038,99 @@ def incident(raw, phone, image, start, end, *, launch_by=None, paths=None, captu
         return None
 
 
+POSIX = os.name == "posix"
+
+
+def report_directory(folder):
+    try:
+        try:
+            if folder.resolve() != folder:
+                return "redirected", set()
+        except RuntimeError:  # Older Python raises for symlink loops.
+            return "redirected", set()
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            return "absent", set()
+        if stat.S_ISLNK(info.st_mode):
+            return "redirected", set()
+        if not stat.S_ISDIR(info.st_mode):
+            return "not-directory", set()
+        descriptor = None
+        try:
+            # A pathname scan can silently enumerate a replacement, including an empty directory.
+            if POSIX:
+                descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                if not os.path.samestat(info, os.fstat(descriptor)):
+                    return "redirected", set()
+            paths = set()
+            with os.scandir(descriptor if POSIX else folder) as entries:
+                for i, entry in enumerate(entries):
+                    if i >= 2048:
+                        return "limit", set()
+                    if entry.name.startswith("Roomwork-") and entry.name.endswith(".ips"):
+                        paths.add(folder / entry.name)
+            if POSIX and (not os.path.samestat(info, folder.lstat()) or folder.resolve(strict=True) != folder):
+                return "redirected", set()
+            return "inspected", paths
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    except RuntimeError:
+        return "redirected", set()
+    except PermissionError:
+        return "permission", set()
+    except NotADirectoryError:
+        return "not-directory", set()
+    except OverflowError:
+        return "limit", set()
+    except OSError as error:
+        return ("redirected" if error.errno == errno.ELOOP else "io"), set()
+    except ValueError:
+        return "io", set()
+
+
 def incident_files(phone):
     library = Path.home() / "Library"
     logs = library / "Developer/CoreSimulator/Devices" / phone / "data/Library/Logs"
-    paths = set()
-    available = False
-    for folder in (library / "Logs/DiagnosticReports", logs / "CrashReporter", logs / "DiagnosticReports"):
-        if folder.resolve() != folder:
-            raise ValueError("Redirected incident directory")
-        try:
-            folder.stat()
-        except FileNotFoundError:
-            continue
-        available = True
-        with os.scandir(folder) as entries:
-            for i, entry in enumerate(entries):
-                if i >= 2048:
-                    raise ValueError("Incident inventory limit")
-                if entry.name.startswith("Roomwork-") and entry.name.endswith(".ips"):
-                    paths.add(folder / entry.name)
-    return paths if available else None
+    sources = {
+        "host": report_directory(library / "Logs/DiagnosticReports"),
+        "sim-crash": report_directory(logs / "CrashReporter"),
+        "sim-diagnostic": report_directory(logs / "DiagnosticReports"),
+    }
+    print("Report sources", *(f"{name}={status}" for name, (status, _) in sources.items()), flush=True)
+    return sources
+
+
+class ReportCoverage:
+    """Only an inspected or canonically absent baseline can establish freshness."""
+
+    def __init__(self, sources):
+        self.baseline = {name: files for name, (status, files) in sources.items() if status in ("inspected", "absent")}
+        self.inspected = {name for name, (status, _) in sources.items() if status == "inspected"}
+        self.incomplete = len(self.baseline) != len(sources)
+        self.unresolved = False
+
+    def summary(self):
+        if self.incomplete:
+            return "partial" if self.baseline else "unavailable"
+        return "available" if self.inspected else "absent"
+
+    def changes(self, sources):
+        new = set()
+        searched = False
+        for name, (status, files) in sources.items():
+            if name not in self.baseline:
+                # A recovered source cannot date its files or rule out a competitor.
+                if files:
+                    self.unresolved = True
+            elif status == "inspected":
+                searched = True
+                self.inspected.add(name)
+                new.update(files - self.baseline[name])
+            elif status != "absent" or name in self.inspected:
+                self.incomplete = True
+        return new, searched
 
 
 def report_identity(info):
@@ -1103,18 +1184,19 @@ def incomplete_report(raw):
 
 
 def fresh_incidents(before, phone, image, start, end, *, history=None, **bounds):
-    if before is None or not image:
+    if not image:
+        return "image-unavailable", []
+    if before is None or not before.baseline:
         return "unavailable", []
     history = {} if history is None else history
     matches = []
     pending = rejected = False
     try:
-        current = incident_files(phone)
-        new = set() if current is None else current - before
-        if len(new) > 4 or not history.keys() <= new:
+        new, searched = before.changes(incident_files(phone))
+        if before.unresolved or len(new) > 4 or not history.keys() <= new:
             return "ambiguous", []
-        if current is None:
-            return "absent", []
+        if not searched:
+            return ("unsearched" if before.incomplete else "absent"), []
         for path in new:
             raw, info, final, observed = read_report(path, start, end)
             identity = report_identity(final)
@@ -1161,6 +1243,8 @@ def fresh_incidents(before, phone, image, start, end, *, history=None, **bounds)
         return ("ambiguous" if matches else "rejected"), []
     if pending:
         return "pending", []
+    if before.incomplete:
+        return ("partial-match" if matches else "partial"), matches
     return ("matched" if matches else "no-match"), matches
 
 
@@ -1219,15 +1303,13 @@ def process_sample(phone, stamp=None, *, paths=None):
 def baseline(phone):
     state, _ = process_sample(phone)
     try:
-        paths = incident_files(phone)
-        reports = "available" if paths is not None else "absent"
-        if paths is None:
-            paths = set()
+        coverage = ReportCoverage(incident_files(phone))
+        reports = coverage.summary()
     except (OSError, ValueError):
-        paths = None
+        coverage = None
         reports = "unavailable"
     print(f"Before launch process={state} reports={reports}", flush=True)
-    return state, paths
+    return state, coverage
 
 
 class ObservationWindow:
@@ -1273,7 +1355,7 @@ def conflicting_samples(samples):
     return False
 
 
-def observe_app(before, phone, image, stamp, started, stable, early, *, tick=None, paths=None):
+def observe_app(before, phone, image, stamp, started, stable, early, *, tick=None, paths=None, expected_pid=None):
     # A name-only PID constrains attribution but is never an argument match.
     window = ObservationWindow(started, tick)
     samples = [early]
@@ -1313,7 +1395,7 @@ def observe_app(before, phone, image, stamp, started, stable, early, *, tick=Non
             initial = state = sample()
             if state not in ("ambiguous", "unavailable"):
                 source, matches = scan()
-                blocked = ("ambiguous", "multiple", "unsafe", "unavailable")
+                blocked = ("ambiguous", "multiple", "unsafe", "unavailable", "image-unavailable")
                 for delay in (2, 4, 6):
                     if stable or source in blocked or not window.pause(delay):
                         break
@@ -1337,18 +1419,29 @@ def observe_app(before, phone, image, stamp, started, stable, early, *, tick=Non
         matches = []
 
     seen = {s[1] for s in samples if s[1] is not None}
-    verified = any(s[0] in ("running", "stopped", "exiting") for s in samples)
+    if expected_pid is not None:
+        # Zero means no trustworthy launch receipt. Never attribute an unrelated report.
+        if expected_pid == 0:
+            state = "ambiguous"
+        else:
+            seen.add(expected_pid)
     if len(seen) > 1 or len(paths) > 1 or conflicting_samples(samples):
         state = "ambiguous"
     pid = next(iter(seen), None)
-    if verified and state not in ("ambiguous", "unavailable"):
-        print(f"Launch argument match pid={pid}", flush=True)
+    if source == "matched" and matches and expected_pid is not None and matches[0]["pid"] != expected_pid:
+        source = "ambiguous"
+    if source == "partial-match" and (state != "absent" or len(matches) != 1 or pid not in (None, matches[0]["pid"])):
+        source = "ambiguous"
     print(f"Pre-termination early={early[0]} initial={initial} final={state} reports={source}", flush=True)
     if state == initial == "running" and source in ("no-match", "absent"):
-        print(f"App status=running pid={pid}", flush=True)
+        print("App status=running", flush=True)
         return source == "no-match"
     if state == "absent" and source == "matched" and len(matches) == 1 and pid in (None, matches[0]["pid"]):
-        print("App status=incident", json.dumps(matches[0], sort_keys=True), flush=True)
+        print(
+            "App status=incident",
+            json.dumps({k: v for k, v in matches[0].items() if k != "pid"}, sort_keys=True),
+            flush=True,
+        )
     else:
         print("App status=unknown", flush=True)
     return False
@@ -1389,6 +1482,429 @@ def launch_output(console, window):
         messages[:3],
         flush=True,
     )
+
+
+# Only this private, inherited socket carries LLDB state. The simulator and the app
+# are launched separately and never inherit either endpoint.
+STARTUP = ("identity", "attached", "image", "suspended", "armed", "resume-entry", "entry", "resume-pairing", "running")
+DEBUG_FAILURES = {
+    "identity-mismatch",
+    "attach-denied",
+    "attach-failed",
+    "image-mismatch",
+    "entry-unresolved",
+    "resume-failed",
+    "state-unknown",
+    "tool-error",
+    "detach-failed",
+    "detached",
+    "exit-unknown",
+}
+FRAME_LABELS = {
+    "Roomwork": "app",
+    "dyld": "loader",
+    "dyld_sim": "loader",
+    "libswiftCore.dylib": "swift",
+    "libobjc.A.dylib": "objc",
+    "UIKitCore": "uikit",
+    "SwiftUI": "swiftui",
+    "SwiftUICore": "swiftui",
+    "libsystem_kernel.dylib": "kernel",
+    "libsystem_c.dylib": "libc",
+    "libsystem_pthread.dylib": "pthread",
+}
+
+
+def same_module(module, path, image):
+    spec = module.GetFileSpec()
+    return (
+        module.IsValid()
+        and spec.IsValid()
+        and spec.GetFilename() == "Roomwork"
+        and spec.GetDirectory() == os.path.dirname(path)
+        and canonical_uuid(module.GetUUIDString()) == image
+    )
+
+
+def stop_context(api, process):
+    # A debugger stop is not a crash verdict. Do not evaluate a target expression
+    # or publish arbitrary function names, exception strings or paths.
+    for index in range(min(process.GetNumThreads(), 64)):
+        thread = process.GetThreadAtIndex(index)
+        reason = thread.GetStopReason()
+        if reason in (api.eStopReasonInvalid, api.eStopReasonNone):
+            continue
+        kind = "other"
+        if reason == api.eStopReasonException:
+            kind = "exception"
+        elif reason == api.eStopReasonSignal:
+            kind = "signal"
+            if thread.GetStopReasonDataCount() == 1:
+                kind = SIGNALS.get(thread.GetStopReasonDataAtIndex(0), "signal")
+        elif reason == api.eStopReasonBreakpoint:
+            kind = "breakpoint"
+        frames = []
+        for number in range(min(8, thread.GetNumFrames())):
+            frame = thread.GetFrameAtIndex(number)
+            label = FRAME_LABELS.get(frame.GetModule().GetFileSpec().GetFilename())
+            if label == "objc" and frame.GetFunctionName() in (
+                "objc_exception_throw",
+                "objc_terminate",
+                "_objc_terminate",
+            ):
+                label = "objc-throw" if frame.GetFunctionName() == "objc_exception_throw" else "objc-terminate"
+            if label and label not in frames:
+                frames.append(label)
+        return "stop " + kind + " " + ("+".join(frames) or "unknown")
+    return "stop other unknown"
+
+
+def debugger_state(api, process):
+    state = process.GetState()
+    if state == api.eStateExited:
+        status = process.GetExitStatus()
+        return f"exited {status}" if type(status) is int and 0 <= status <= 255 else "exit-unknown"
+    if state in (api.eStateStopped, api.eStateCrashed, api.eStateSuspended):
+        return stop_context(api, process)
+    if state == api.eStateRunning:
+        return "running"
+    if state == api.eStateDetached:
+        return "detached"
+    return "state-unknown"
+
+
+def debug_target(api, debugger, channel, request):
+    phone, stamp, pid, path, image = request
+
+    def send(message):
+        channel.sendall(message.encode("ascii"))
+
+    debugger.SetAsync(False)
+    target = debugger.CreateTarget(path)
+    error = api.SBError()
+    if not target.IsValid() or not same_module(target.GetModuleAtIndex(0), path, image):
+        return "image-mismatch"
+    paths = set()
+    status, observed = process_sample(phone, stamp, paths=paths)
+    if status not in ("stopped", "running") or observed != pid or paths != {path}:
+        return "identity-mismatch"
+    send("identity")
+    process = target.AttachToProcessWithID(debugger.GetListener(), pid, error)
+    if error.Fail():
+        detail = error.GetCString() or ""
+        return (
+            "attach-denied"
+            if re.search(r"not allowed|not permitted|permission denied|denied attach", detail, re.I)
+            else "attach-failed"
+        )
+    if not process.IsValid() or process.GetProcessID() != pid:
+        return "attach-failed"
+    send("attached")
+    if process.GetState() == api.eStateExited:
+        return debugger_state(api, process)
+    confirmed = set()
+    status, observed = process_sample(phone, stamp, paths=confirmed)
+    if status not in ("stopped", "running") or observed != pid or confirmed != {path}:
+        return debugger_state(api, process) if process.GetState() == api.eStateExited else "identity-mismatch"
+    if not same_module(target.GetModuleAtIndex(0), path, image):
+        return "image-mismatch"
+    send("image")
+    settle = time.monotonic() + 2
+    while process.GetState() in (api.eStateAttaching, api.eStateLaunching) and time.monotonic() < settle:
+        time.sleep(0.02)
+    if process.GetState() != api.eStateStopped:
+        event = debugger_state(api, process)
+        return "state-unknown" if event == "running" else event
+    # SIGSTOP and SIGTRAP can come from attachment. Preserve other first
+    # stops without resuming through an exception or calling it a crash.
+    initial = process.GetSelectedThread()
+    reason = initial.GetStopReason()
+    if reason == api.eStopReasonException or (
+        reason == api.eStopReasonSignal
+        and (initial.GetStopReasonDataCount() != 1 or initial.GetStopReasonDataAtIndex(0) not in (5, 17))
+    ):
+        return stop_context(api, process)
+    send("suspended")
+    bp = target.BreakpointCreateByName("main", "Roomwork")
+    if not bp.IsValid() or bp.GetNumLocations() != 1:
+        return "entry-unresolved"
+    location = bp.GetLocationAtIndex(0)
+    if not location.IsResolved() or not same_module(location.GetAddress().GetModule(), path, image):
+        return "entry-unresolved"
+    send("armed")
+    send("resume-entry")
+    # Synchronous Continue stops at entry, a different stop, or exit. The outer
+    # supervisor enforces the deadline even if a debugger API call blocks.
+    continued = process.Continue()
+    if process.GetState() != api.eStateStopped:
+        event = debugger_state(api, process)
+        return "state-unknown" if event == "running" else event
+    if continued.Fail():
+        return "resume-failed"
+    thread = process.GetSelectedThread()
+    if not (
+        thread.IsValid()
+        and thread.GetStopReason() == api.eStopReasonBreakpoint
+        and thread.GetStopReasonDataCount() == 2
+        and thread.GetStopReasonDataAtIndex(0) == bp.GetID()
+        and thread.GetStopReasonDataAtIndex(1) == location.GetID()
+        and same_module(thread.GetFrameAtIndex(0).GetModule(), path, image)
+        and 0 < thread.GetFrameAtIndex(0).GetPC() == location.GetAddress().GetLoadAddress(target) < 2**64 - 1
+    ):
+        return stop_context(api, process)
+    send("entry")
+    if not target.BreakpointDelete(bp.GetID()):
+        return "resume-failed"
+    previous = process.GetStopID()
+    debugger.SetAsync(True)
+    if process.Continue().Fail():
+        return debugger_state(api, process) if process.GetState() == api.eStateExited else "resume-failed"
+    send("resume-pairing")
+    end = time.monotonic() + 2
+    while process.GetState() == api.eStateStopped and process.GetStopID() == previous:
+        if time.monotonic() >= end:
+            return "resume-failed"
+        time.sleep(0.02)
+    while True:
+        event = debugger_state(api, process)
+        if event != "running":
+            return event
+        send("running")
+        command = channel.recv(16)
+        if command == b"finish":
+            event = debugger_state(api, process)
+            if event != "running":
+                return event
+            return "released" if process.Detach().Success() else "detach-failed"
+        if command != b"state":
+            return "tool-error"
+
+
+def lldb_main(api, debugger, descriptor):
+    with socket.socket(fileno=descriptor) as channel:
+        channel.set_inheritable(False)
+        channel.settimeout(35)
+        try:
+            result = debug_target(api, debugger, channel, json.loads(channel.recv(4096)))
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, IndexError, SystemExit):
+            result = "tool-error"
+        channel.sendall(result.encode("ascii"))
+
+
+def checked_event(packet):
+    message = packet.decode("ascii")
+    if message in (*STARTUP, *DEBUG_FAILURES, "released"):
+        return message
+    if re.fullmatch(r"exited (?:0|[1-9][0-9]{0,2})", message) and int(message[7:]) <= 255:
+        return message
+    parts = message.split(" ")
+    if (
+        len(parts) == 3
+        and parts[0] == "stop"
+        and parts[1] in ("other", "signal", "exception", "breakpoint", *SIGNALS.values())
+    ):
+        frames = parts[2].split("+")
+        if len(frames) <= 8 and set(frames) <= {"unknown", "objc-throw", "objc-terminate", *FRAME_LABELS.values()}:
+            return message
+    raise ValueError("Debugger protocol")
+
+
+def reap_group(child):
+    # A pipe held by a descendant must not extend either deadline. Signal only
+    # the new session we created. Do not wait for EOF in teardown.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        if child.poll() is None:
+            raise
+    child.wait(timeout=2)
+
+
+def bounded_run(command, *, timeout):
+    # Read stdout and stderr independently. A flood or a descendant holding
+    # either pipe open is an error, never a partial successful receipt.
+    until = time.monotonic() + timeout
+    complete = False
+    child = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+    )
+    try:
+        streams = {child.stdout: bytearray(), child.stderr: bytearray()}
+        pending = list(streams)
+        while pending:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            ready = select.select(pending, [], [], remaining)[0]
+            if not ready:
+                raise subprocess.TimeoutExpired(command, timeout)
+            for stream in ready:
+                block = os.read(stream.fileno(), 65536)
+                if not block:
+                    pending.remove(stream)
+                elif len(streams[stream]) + len(block) > LIMIT:
+                    raise ValueError("Command output limit")
+                else:
+                    streams[stream].extend(block)
+        status = child.wait(timeout=max(0, until - time.monotonic()))
+        complete = True
+        return subprocess.CompletedProcess(
+            command, status, *(data.decode("utf-8", "replace") for data in streams.values())
+        )
+    finally:
+        child.stdout.close()
+        child.stderr.close()
+        if not complete:
+            reap_group(child)
+
+
+def simctl_output(args, end):
+    limit = min(end - time.monotonic(), 12)
+    if limit <= 0:
+        raise CommandTimeout("Startup timeout")
+    result = bounded_run(["/usr/bin/xcrun", "simctl", *args], timeout=limit)
+    status = result.returncode
+    if args[0] == "launch":
+        print(
+            "Simulator launch client=" + ("exit-zero" if status == 0 else "signal" if status < 0 else "exit-nonzero"),
+            flush=True,
+        )
+    require(status == 0, "Startup client failed")
+    return result.stdout + result.stderr if args[0] == "help" else result.stdout
+
+
+class DebugMonitor:
+    def __init__(self, child, channel):
+        self.child = child
+        self.stdout = child.stdout
+        self.channel = channel
+        self.terminal = False
+        self.noise = bytearray()
+
+    def expect(self, expected, end):
+        while self.child.poll() is None or select.select([self.channel], [], [], 0)[0]:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise CommandTimeout("Debugger deadline")
+            drain(self.stdout, self.noise)
+            self.channel.settimeout(min(remaining, 0.25))
+            try:
+                event = checked_event(self.channel.recv(256))
+            except socket.timeout:
+                continue
+            if event != expected:
+                self.terminal = True
+                if event in DEBUG_FAILURES or event.startswith(("stop ", "exited ")):
+                    print("Debugger", event, flush=True)
+                else:
+                    print("Debugger protocol-invalid", flush=True)
+                return False
+            if expected != "running":
+                print("Debugger", expected, flush=True)
+            return True
+        print("Debugger client-ended", flush=True)
+        self.terminal = True
+        return False
+
+    def poll(self):
+        if self.terminal:
+            return 1
+        try:
+            self.channel.sendall(b"state")
+            if self.expect("running", time.monotonic() + 1):
+                return None
+        except CommandTimeout:
+            print("Debugger state-timeout", flush=True)
+        except (OSError, ValueError):
+            print("Debugger state-unconfirmed", flush=True)
+        self.terminal = True
+        return 1
+
+
+def close_monitor(monitor):
+    child = monitor.child
+    try:
+        if monitor.terminal:
+            return False
+        monitor.channel.sendall(b"finish")
+        return monitor.expect("released", time.monotonic() + 2) and child.wait(timeout=2) == 0
+    finally:
+        monitor.channel.close()
+        if child.poll() is None:
+            reap_group(child)
+
+
+def attach_monitor(request, end):
+    parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    child = None
+    try:
+        with peer:
+            # No launch data or app text is interpolated into LLDB commands.
+            script = (
+                f'script import runpy; runpy.run_path("CI/apple.py")["lldb_main"](lldb, lldb.debugger, {peer.fileno()})'
+            )
+            child = subprocess.Popen(
+                ["/usr/bin/xcrun", "lldb", "--no-lldbinit", "--batch", "-o", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                pass_fds=(peer.fileno(),),
+                env={
+                    key: os.environ[key]
+                    for key in ("DEVELOPER_DIR", "HOME", "TMPDIR", "PATH", "LANG", "USER", "LOGNAME")
+                    if key in os.environ
+                },
+                start_new_session=True,
+            )
+        os.set_blocking(child.stdout.fileno(), False)
+        parent.settimeout(1)
+        parent.sendall(json.dumps(request).encode())
+        monitor = DebugMonitor(child, parent)
+        for expected in STARTUP:
+            require(monitor.expect(expected, end), "Debugger startup incomplete")
+        print("Debugger running after entry", flush=True)
+        return monitor
+    except (Exception, SystemExit):
+        parent.close()
+        if child is not None:
+            child.stdout.close()
+            if child.poll() is None:
+                secondary("Debugger teardown", lambda: reap_group(child))
+        raise
+
+
+def start_monitor(command, bundle, image, paths, binding, deadline, baseline_state, marker):
+    phone, identifier, stamp = command[4], command[5], command[-1]
+    require(deadline - time.time() >= PAIRING_SECONDS + 55, "Insufficient time for a complete pairing observation")
+    end = time.monotonic() + 55
+    require(
+        baseline_state == "absent" and image and not marker.exists() and not marker.is_symlink(), "Startup precondition"
+    )
+    help_text = simctl_output(["help", "launch"], end)
+    require(re.search(r"(?<![\w-])--wait-for-debugger(?![\w-])", help_text), "Suspension unavailable")
+    print("Simulator suspension supported", flush=True)
+    installed = Path(simctl_output(["get_app_container", phone, identifier, "app"], end).strip()) / "Roomwork"
+    binary = bundle / "Roomwork"
+    require(
+        app_path(str(installed), phone)
+        and installed.resolve(strict=True) == installed
+        and installed.is_file()
+        and installed.stat().st_size == binary.stat().st_size < 128 * 1024 * 1024
+        and installed.read_bytes() == binary.read_bytes(),
+        "Installed identity mismatch",
+    )
+    paths.add(str(installed))
+    print("Installed executable verified", flush=True)
+    binding["attempted"] = True
+    result = simctl_output(command[2:], end)
+    match = re.fullmatch(re.escape(BUNDLE) + r": ([1-9][0-9]{0,4})\n", result)
+    require(match and int(match[1]) > 1, "Ambiguous launch response")
+    pid = int(match[1])
+    binding["pid"] = pid
+    print("Simulator launch PID received", flush=True)
+    require(time.monotonic() < end, "Debugger deadline")
+    return attach_monitor([phone, stamp, pid, str(installed), image], end)
 
 
 def launch(work):
@@ -1437,7 +1953,7 @@ def launch(work):
         "/usr/bin/xcrun",
         "simctl",
         "launch",
-        "--console",
+        "--wait-for-debugger",
         phone,
         identifier,
         "-OfflinePairingFixture",
@@ -1454,9 +1970,12 @@ def launch(work):
     nonblocking = False
     early = ("unsampled", None, None)
     paths = set()
-    tick = time.monotonic()
+    tick = resumed = time.monotonic()
+    binding = {}
 
     def sample_console():
+        if isinstance(process, DebugMonitor):
+            tail.extend(process.noise)
         drain(process.stdout, tail)
         launch_output(tail, "before-termination")
 
@@ -1464,7 +1983,7 @@ def launch(work):
         nonlocal ready_checks, early
         drain(process.stdout, tail)
         if launch_marker(marker) != "ready":
-            if early[0] == "unsampled" and 0.4 <= time.monotonic() - tick < 5 and before[0] == "absent":
+            if early[0] == "unsampled" and 0.4 <= time.monotonic() - resumed < 5 and before[0] == "absent":
                 began = time.time()
                 early = (*process_sample(phone, stamp, paths=paths), time.time(), began)
             return False
@@ -1472,41 +1991,63 @@ def launch(work):
         return True
 
     try:
-        with stage("launch-console"):
-            process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
-            )
+        with stage("suspended-startup", 55):
+            try:
+                process = start_monitor(command, bundle, image, paths, binding, deadline, before[0], marker)
+            except (CommandTimeout, subprocess.TimeoutExpired):
+                print("Startup outcome=timeout", flush=True)
+                raise
+            except (OSError, ValueError):
+                print("Startup outcome=tool-or-protocol-error", flush=True)
+                raise
             os.set_blocking(process.stdout.fileno(), False)
             nonblocking = True
+            require(deadline - time.time() >= PAIRING_SECONDS, "Insufficient time for a complete pairing observation")
+        resumed = time.monotonic()
         with stage("marker-stability", 62):
             stable = stable_launch(process, ready, 60) and process.poll() is None
             if not stable:
-                error = CommandTimeout if not ready_checks and time.monotonic() - tick >= 60 else DiagnosticFailure
-                raise error("Offline pairing unconfirmed. Console did not stay alive or the marker was not stable")
+                error = CommandTimeout if not ready_checks and time.monotonic() - resumed >= 60 else DiagnosticFailure
+                raise error("Offline pairing unconfirmed. Monitor did not stay alive or the marker was not stable")
     finally:
         try:
+            observed = False
             if process is not None:
                 observed = secondary(
-                    "Launch observation", lambda: launch_observation(process, marker, ready_checks, tick)
+                    "Launch observation", lambda: launch_observation(process, marker, ready_checks, resumed)
                 )
                 if not stable and nonblocking:
                     secondary("Console diagnosis", sample_console)
-                consistent = secondary(
-                    "App status=unknown",
-                    lambda: observe_app(before, phone, image, stamp, started, stable, early, tick=tick, paths=paths),
-                )
-                consistent = consistent and observed and process.poll() is None
+            else:
+                print("Debugger startup unconfirmed, pairing not evaluated", flush=True)
+                secondary("Launch marker", lambda: print("Pre-termination marker=" + launch_marker(marker), flush=True))
+            consistent = secondary(
+                "App status=unknown",
+                lambda: observe_app(
+                    before,
+                    phone,
+                    image,
+                    stamp,
+                    started,
+                    stable,
+                    early,
+                    tick=tick,
+                    paths=paths,
+                    expected_pid=binding.get("pid", 0),
+                ),
+            )
+            consistent = consistent and observed and process.poll() is None
         finally:
             try:
-                terminated = secondary(
+                if process is not None:
+                    closed = secondary("Monitor teardown", lambda: close_monitor(process))
+                    released = secondary("Monitor pipe close", process.stdout.close)
+            finally:
+                terminated = binding.get("attempted", False) and secondary(
                     "App termination", lambda: capture("xcrun", "simctl", "terminate", phone, identifier, timeout=10)
                 )
                 if terminated:
                     print("App termination request succeeded", flush=True)
-            finally:
-                if process is not None:
-                    closed = secondary("Console teardown", lambda: end_process(process))
-                    released = secondary("Console pipe close", process.stdout.close)
     require(consistent, "Conflicting or failed app observation")
     require(terminated and closed and released, "Simulator launch teardown could not be confirmed")
     print("Offline pairing visible and stable. Simulator app terminated successfully.")
@@ -1529,9 +2070,6 @@ def cleanup(work):
             request = "unavailable"
         probe = time.monotonic()
         print(f"Shutdown request={request} limit=15s elapsed={probe - start:.1f}s", flush=True)
-        if request == "succeeded":
-            print("Shutdown verification=not-needed", flush=True)
-            return
         try:
             inventory = json.loads(capture("xcrun", "simctl", "list", "devices", "-j", timeout=10))
             states = [p["state"] for group in inventory["devices"].values() for p in group if p["udid"] == phone]

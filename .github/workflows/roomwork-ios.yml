@@ -15,8 +15,8 @@ jobs:
     if: >-
       github.repository == 'loadxf/Roomwork' && github.repository_id == '1516185299' &&
       github.event.repository.private && github.event_name == 'push' &&
-      github.ref == 'refs/heads/ios/core-test' && github.run_number == '9' && github.run_attempt == '1' &&
-      github.event.before == '755000585ff86c0e001ea1b966a3497c9e25bfe4' &&
+      github.ref == 'refs/heads/ios/core-test' && github.run_number == '10' && github.run_attempt == '1' &&
+      github.event.before == 'a31468fa640024050d0af343fbef668fbbaccf62' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: macos-26
     timeout-minutes: 15
@@ -32,7 +32,7 @@ jobs:
         timeout-minutes: 1
         with:
           persist-credentials: false
-      - name: Observe offline pairing once (diagnostic only)
+      - name: Observe offline pairing under LLDB once (diagnostic only)
         timeout-minutes: 13
         run: python3 -I -B CI/apple.py diagnose
       - name: Shut down the disposable iPhone
