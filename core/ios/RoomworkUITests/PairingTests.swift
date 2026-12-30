@@ -18,8 +18,12 @@ final class PairingTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-OfflinePairingFixture"] + extra
         app.launch()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), "The pairing app must reach the foreground")
-        XCTAssertTrue(app.staticTexts["fixture"].waitForExistence(timeout: 8))
+        let foreground = app.wait(for: .runningForeground, timeout: 15)
+        let stage = foreground ? "" : observe(app, extra.isEmpty ? 3 : 4, "unpaired:foreground")
+        XCTAssertTrue(foreground, "The pairing app must reach the foreground " + stage)
+        let found = app.staticTexts["fixture"].waitForExistence(timeout: 8)
+        let report = found ? "" : observe(app, extra.isEmpty ? 3 : 4, "unpaired:fixture")
+        XCTAssertTrue(found, report)
         return app
     }
 
@@ -117,7 +121,9 @@ final class PairingTests: XCTestCase {
             app.launchEnvironment["FIXTURE_LIST"] = #"{"proposals":[]}"#
         }
         app.launch()
-        XCTAssertTrue(app.staticTexts["Offline paired fixture"].waitForExistence(timeout: 15))
+        let found = app.staticTexts["Offline paired fixture"].waitForExistence(timeout: 15)
+        let report = found ? "" : observe(app, emptyWork ? 1 : 2, "paired:fixture")
+        XCTAssertTrue(found, report)
         return app
     }
 
@@ -159,5 +165,43 @@ final class PairingTests: XCTestCase {
             app.tabBars.buttons["Work"].tap()
             XCTAssertTrue(app.tabBars.buttons["Work"].wait(for: \.isSelected, toEqual: true, timeout: 5))
         }
+    }
+}
+
+extension PairingTests {
+    // Indices follow the sorted test declarations. Preserve state before any accessibility query.
+    @MainActor private func observe(_ app: XCUIApplication, _ index: Int, _ stage: String) -> String {
+        let state = app.state
+        let name: String
+        switch state {
+        case .unknown: name = "unknown"
+        case .notRunning: name = "notRunning"
+        case .runningBackgroundSuspended: name = "runningBackgroundSuspended"
+        case .runningBackground: name = "runningBackground"
+        case .runningForeground: name = "runningForeground"
+        @unknown default: name = "unknown"
+        }
+        let prefix = "RWUI:\(index):\(stage):\(name):"
+        NSLog("%@", prefix + "-")
+        guard state == .runningForeground else { return prefix + "-" }
+        let all = app.descendants(matching: .any)
+        let elements = [
+            app.windows.firstMatch,
+            all.matching(NSPredicate(format: "label == %@", "Roomwork locked")).firstMatch,
+            all.matching(NSPredicate(format: "label == %@ OR label == %@", "Checking access…", "Check access again")).firstMatch,
+            app.textFields.matching(identifier: "origin").firstMatch,
+            all.matching(NSPredicate(format: "label == %@", "Offline pairing fixture")).firstMatch,
+            all.matching(NSPredicate(format: "identifier == %@", "fixture")).firstMatch,
+            all.matching(NSPredicate(format: "label == %@", "Offline paired fixture")).firstMatch,
+            app.tabBars.firstMatch
+        ]
+        var bits = ""
+        for element in elements {
+            guard app.state == .runningForeground else { break }
+            bits += element.exists ? "1" : "0"
+        }
+        let report = prefix + bits.padding(toLength: elements.count, withPad: "?", startingAt: 0)
+        NSLog("%@", report)
+        return report
     }
 }

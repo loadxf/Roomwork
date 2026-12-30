@@ -6,9 +6,11 @@ struct RoomworkApp: App {
     @State private var store: Workspace = {
         #if DEBUG && targetEnvironment(simulator)
         if PairedFixture.enabled {
+            observeOffline("init-paired")
             return Workspace(vault: PairedFixture(), transport: PairedTransport())
         }
         if UnpairedFixture.enabled {
+            observeOffline(ProcessInfo.processInfo.arguments.contains("-OfflinePairingFixture") ? "init-unpaired" : "init-hosted")
             return Workspace(vault: UnpairedFixture(), transport: UnpairedFixture())
         }
         #endif
@@ -22,10 +24,19 @@ struct RoomworkApp: App {
                 Group {
                     if store.locked {
                         LockedView()
+                            #if DEBUG && targetEnvironment(simulator)
+                            .onAppear { observeOffline("view-locked") }
+                            #endif
                     } else if store.inbox != nil {
                         Desk()
+                            #if DEBUG && targetEnvironment(simulator)
+                            .onAppear { observeOffline("view-desk") }
+                            #endif
                     } else {
                         PairView()
+                            #if DEBUG && targetEnvironment(simulator)
+                            .onAppear { observeOffline("view-pair") }
+                            #endif
                     }
                 }
                 .environment(store)
@@ -41,9 +52,27 @@ struct RoomworkApp: App {
                 if value == .background { store.sleep() }
             }
             .task(id: phase) {
+                #if DEBUG && targetEnvironment(simulator)
+                switch phase {
+                case .active: observeOffline("active")
+                case .inactive: observeOffline("inactive")
+                case .background: observeOffline("background")
+                @unknown default: observeOffline("unknown")
+                }
+                #endif
                 guard phase == .active else { return }
-                if store.locked { await store.wake() }
-                else if store.inbox != nil { await store.refresh() }
+                if store.locked {
+                    #if DEBUG && targetEnvironment(simulator)
+                    observeOffline("wake")
+                    #endif
+                    await store.wake()
+                    #if DEBUG && targetEnvironment(simulator)
+                    observeOffline("woke")
+                    #endif
+                } else if store.inbox != nil { await store.refresh() }
+                #if DEBUG && targetEnvironment(simulator)
+                observeOffline(store.locked ? "locked" : (store.inbox != nil ? "paired" : "unpaired"))
+                #endif
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(5)) } catch { return }
                     if store.local != nil && !store.vaultFailure { await store.refresh() }
@@ -54,6 +83,14 @@ struct RoomworkApp: App {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+private func observeOffline(_ stage: String) {
+    let info = ProcessInfo.processInfo
+    guard !info.arguments.contains("-VerifySimulatorLaunch") else { return }
+    guard info.environment["ROOMWORK_OFFLINE_TEST"] == "1" || info.arguments.contains("-OfflinePairedFixture")
+        || info.arguments.contains("-OfflinePairingFixture") else { return }
+    NSLog("RWAPP:%@", stage)
+}
+
 private final class PairedFixture: Vault {
     static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("-OfflinePairedFixture") }
     private var state: LocalState? = {

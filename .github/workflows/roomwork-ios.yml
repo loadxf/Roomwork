@@ -15,8 +15,8 @@ jobs:
     if: >-
       github.repository == 'loadxf/Roomwork' && github.repository_id == '1516185299' &&
       github.event.repository.private && github.event_name == 'push' &&
-      github.ref == 'refs/heads/ios/core-test' && github.run_number == '13' && github.run_attempt == '1' &&
-      github.event.before == '1e43da8747acea24929b47843c401787f3018333' &&
+      github.ref == 'refs/heads/ios/core-test' && github.run_number == '14' && github.run_attempt == '1' &&
+      github.event.before == 'ac774acb2580b8812acb1cc7220fc22df2d624c9' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: macos-26
     timeout-minutes: 24

@@ -43,15 +43,17 @@ HOSTED = "RoomworkTests"
 TARGETS = (UI, HOSTED)
 capture_end = None
 
-# Bind this slot to the reviewed recipe and the same 32 product inputs as the parent.
-PARENT = "1e43da8747acea24929b47843c401787f3018333"
-PARENT_MANIFEST = "72d883660c850136e4a220b5beace099a072a6f382c03722c5fe7a36d4eb8761"
+# Bind this slot to the reviewed recipe and the same 30 product inputs as the parent.
+PARENT = "ac774acb2580b8812acb1cc7220fc22df2d624c9"
+PARENT_MANIFEST = "4e40ef4af8fd5027a3e43e61e02de0cb45eeb721db284aa19ccf2784152730c0"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "93e5f0897880f69ca328065e0ce2447c18cef6fda2ebe271125bf0814ac5480f",
-    "core/ios/CI/apple.py": "a9cd40134c72907af30b6944fd9e1af0b4332a842b568541f2ba31ecd8fbb7e9",
+    ".github/workflows/roomwork-ios.yml": "a790a502c9429a425a56f8e067b6215f27b77acd7bf86b57491a2f8d2506bcd3",
+    "core/ios/CI/apple.py": "3d27923290b8d0ecd7600707b13d3b040737d7ebfa3399281f9e4641bde43ee4",
+    "core/ios/Roomwork/RoomworkApp.swift": "4cec0bde04b0576fcd61ae81d5034d6401bcafc1409f5990d8341d0436466caa",
+    "core/ios/RoomworkUITests/PairingTests.swift": "d047494d1b97f3da0ed059c0b572301542b28406b4dfaaf807922dd075a69473",
 }
-SLOT_SHA256 = "e423028485bbe768d9359972407669d616c2676e7c8f4965c79efe2de71e1b5e"
+SLOT_SHA256 = "ec09cb898da33669e3a1022b3c583cf4adceda3fc4cbcb185caa7a060b31f79e"
 
 
 TEXT_SIGNALS = {
@@ -456,13 +458,15 @@ WORK_LABELS = {
 }
 
 
-def read_pipe(stream, timeout, tail):
+def read_pipe(stream, timeout, tail, markers=None):
     # Keep one bounded tail even on a noisy tool. Never write raw output to disk.
     end = time.monotonic() + timeout
     while (remaining := end - time.monotonic()) > 0 and select.select([stream], [], [], remaining)[0]:
         block = os.read(stream.fileno(), 65536)
         if not block:
             return bytes(tail)
+        if markers is not None:
+            markers.feed(block)
         tail.extend(block)
         del tail[:-65538]
     raise CommandTimeout("Output deadline exceeded")
@@ -535,8 +539,9 @@ def run_xcode(work, name, command, deadline, expected=()):
     finished = False
     limit = max(0, min(int(deadline - time.time()), remaining - int(time.monotonic() - tick)))
     tail = bytearray()
+    markers = MarkerStream(name) if name in TARGETS else None
     try:
-        raw = read_pipe(run.stdout, limit, tail)
+        raw = read_pipe(run.stdout, limit, tail, markers) if markers else read_pipe(run.stdout, limit, tail)
         run.wait(timeout=max(0, min(deadline - time.time(), remaining - (time.monotonic() - tick))))
 
         finished = True
@@ -563,6 +568,8 @@ def run_xcode(work, name, command, deadline, expected=()):
                 flush=True,
             )
         run.stdout.close()
+        if markers and markers.records:
+            evidence(name, "stream", "", markers=markers.records)
     if run.returncode:
         if name in TARGETS:
             terminal_evidence(name, raw, expected)
@@ -620,7 +627,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "13",
+        "GITHUB_RUN_NUMBER": "14",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1171,7 +1178,70 @@ def native_fields(text):
     return fields
 
 
+APP_STAGES = set(
+    "init-hosted init-unpaired init-paired active inactive background unknown wake woke locked paired unpaired view-locked view-pair view-desk".split()
+)
+PROBE = re.compile(r"(?:^|\s)RWUI:([12]):(paired):(fixture):|(?:^|\s)RWUI:([34]):(unpaired):(fixture|foreground):")
+STATES = {"unknown", "notRunning", "runningBackgroundSuspended", "runningBackground", "runningForeground"}
+
+
+def snapshot(text, index):
+    match = PROBE.search(text)
+    if not match or text.count("RWUI:") != 1:
+        return None
+    number, role, stage = match.groups()[:3] if match[1] else match.groups()[3:]
+    state, _, bits = text[match.end() :].strip().partition(":")
+    if (
+        int(number) == index
+        and state in STATES
+        and (bits == "-" or state == "runningForeground" and re.fullmatch(r"[01?]{8}", bits))
+    ):
+        return [role, stage, state, bits]
+    return None
+
+
+class MarkerStream:
+    # One target invocation. Preserve init boundaries, even if the tail rolls over.
+    def __init__(self, target):
+        self.target = target
+        self.records = []
+        self.pending = b""
+
+    def feed(self, block):
+        if len(self.records) >= 48:
+            return
+        lines = (self.pending + block).split(b"\n")
+        self.pending = lines.pop()[:513]
+        for raw in lines:
+            if len(raw) > 512 or b"RW" not in raw:
+                continue
+            line = raw.decode(errors="replace").rstrip("\r")
+            if self.target == HOSTED:
+                stage = line.rpartition("RWAPP:")[2]
+                if stage in APP_STAGES and re.fullmatch(LOG_PREFIX + r"RWAPP:[a-z-]+", line):
+                    self.records.append(stage)
+            elif re.fullmatch(LOG_PREFIX + r"RWUI:[1-4]:[A-Za-z01?:-]+", line):
+                index = int(line.partition("RWUI:")[2][0])
+                if data := snapshot(line, index):
+                    self.records.append([index, *data])
+            if len(self.records) >= 48:
+                break
+
+
 def evidence(target, source, text, index=0, **values):
+    if target == UI and source in ("xcodebuild", "summary", "tests") and index and (data := snapshot(text, index)):
+        values["snapshot"] = data
+    if (
+        target == HOSTED
+        and source in ("summary", "tests", "console")
+        and ("exception" in text or "Assertion fail" in text)
+    ):
+        values["incident"] = incident(text)
+    if target == HOSTED and source == "console":
+        stream = MarkerStream(target)
+        stream.feed(text.encode() + b"\n")
+        if stream.records:
+            values["markers"] = stream.records
     row = dict(target=target, source=source, index=index, **values, **native_fields(text))
     print("Native evidence " + json.dumps(row, separators=(",", ":")), flush=True)
     return row
@@ -1263,13 +1333,17 @@ IMAGES = set((TOKENS["framework"] + " " + TOKENS["app"]).split()) | {
     "CoreAutoLayout",
     "AttributeGraph",
 }
-HEADER = re.compile(
+LOG_PREFIX = (
     r"^[ \t]*(?:(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T])?[0-9:]{8}(?:\.[0-9]{1,9})?(?:[+-][0-9:]{4,5}|Z)?[ \t]+)?"
     r"(?:([A-Za-z0-9._-]{1,80}\[[0-9]{1,12})(?::[0-9a-fA-F]{1,16})?\][ \t]+)?"
-    r"(?:\[[A-Za-z0-9._-]{1,64}\][ \t]+)?(?:\*{3} )?"
+    r"(?:\[[A-Za-z0-9._:-]{1,64}\][ \t]+){0,3}"
+)
+HEADER = re.compile(
+    LOG_PREFIX + r"(?:\*{3} )?"
     r"(Assertion fail(?:ure|ed) in |Terminating app due to uncaught exception |uncaught exception |First throw call stack:)(.*)"
 )
-FRAME = re.compile(r"([0-9]{1,3})\s+([\w.-]{1,64})\s+0x[0-9a-fA-F]{1,16}(?:\s+(.{1,384}))?", re.ASCII)
+PREFIX = re.compile(LOG_PREFIX)
+FRAME = re.compile(r"([0-9]{1,3})\s+([\w.+?-]{1,80})\s+(?:0x[0-9a-fA-F]{1,16}|\?{3}|<redacted>)(?:\s+(.+))?", re.ASCII)
 
 
 def safe_symbol(value):
@@ -1318,54 +1392,78 @@ def reason_fields(value):
     return {"reasonState": "masked" if "[masked]" in out else "retained", "reason": reason}
 
 
-def first_throw(lines):
+def first_throw(lines, proc):
     frames = []
     previous = -1
-    status = "partial"
+    gaps = False
+    stop = "limit" if len(lines) == 256 else "end"
     for line in lines:
-        line = line.strip()
-        if line == "(" and previous == -1:
+        prefix = PREFIX.match(line)
+        if prefix[1] and prefix[1] != proc:
+            stop = "process"
+            break
+        line = line[prefix.end() :].strip()
+        if not line or line == "(" and previous == -1:
             continue
         if line == ")":
-            status = "ordered" if frames else "filtered"
+            stop = "closed"
             break
         if line.startswith("(0x") and previous == -1:
-            return {"stack": "unsymbolicated"}
+            return {"stack": "unsymbolicated", "stop": "addresses"}
         m = FRAME.fullmatch(line)
-        if not m or int(m[1]) != previous + 1:
+        if not m:
+            stop = "boundary"
             break
-        previous = int(m[1])
+        index = int(m[1])
+        if index <= previous:
+            stop = "order"
+            break
+        gaps |= index != previous + 1 or m[2] not in IMAGES
+        previous = index
         if m[2] in IMAGES:
-            frames.append([previous, m[2], safe_symbol(m[3] or "")])
+            frames.append([index, m[2], safe_symbol(m[3] or "") if len(m[3] or "") <= 384 else "filtered"])
     project = next((f for f in frames if f[1] in TOKENS["app"].split()), None)
-    selected = frames[:8]
+    selected = frames[:16]
     if project and project not in selected:
         selected[-1] = project
-    return {"stack": status, "frames": selected}
+    status = ("ordered" if frames else "filtered") if stop == "closed" else "partial"
+    return {"stack": status, "frames": selected, "stop": stop, "gaps": gaps or len(frames) > 16}
+
+
+def assertion_site(raw):
+    symbol, _, location = raw.partition(", ")
+    name, _, number = location.rsplit("/", 1)[-1].partition(":")
+    stem, _, ext = name.partition(".")
+    site = [safe_symbol(symbol)]
+    number = number.strip().removesuffix(".")
+    if (name in SWIFT_FILES or stem in SYSTEM_NAMES and ext in ("m", "mm", "swift", "h")) and re.fullmatch(
+        "[1-9][0-9]{0,4}", number
+    ):
+        site.extend([name, int(number)])
+    return site
 
 
 def incident(text):
-    # A single physical clause and immediately following throw only. Never join
-    # records across noise, different processes or successive terminations.
     lines = text[-65536:].split("\n")
-    records = []
+    errors, sites, throws = [], [], []
     for i, line in enumerate(lines):
         m = HEADER.fullmatch(line.rstrip("\r"))
         if m:
-            records.append((i, m[1], m[2], m[3]))
-    errors = [r for r in records if "exception" in r[2]]
-    sites = [r for r in records if r[2].startswith("Assertion")]
-    throws = [r for r in records if r[2].startswith("First")]
+            group = errors if "exception" in m[2] else sites if m[2].startswith("Assertion") else throws
+            if len(group) < 32:
+                group.append((i, m[1], m[3]))
+    counts = [len(errors), len(sites), len(throws)]
     if not errors and not sites:
         return {
+            "counts": counts,
             "state": "unavailable"
             if throws or text.lstrip().startswith("libc++abi: terminating due to uncaught exception")
-            else "absent"
+            else "absent",
         }
-    ambiguous = len(errors) > 1 or len(sites) > 1 or len(throws) > 1
-    event = {"reasonState": "unavailable", "stack": "unavailable"}
+    ambiguity = [label for label, n in zip(("errors", "sites", "throws"), counts, strict=True) if n > 1]
+    event = {"counts": counts, "reasonState": "unavailable", "stack": "unavailable"}
     if errors:
-        pos, proc, _, detail = errors[0]
+        pos, proc, detail = errors[0]
         kind, sep, clause = detail.partition(", reason:")
         kind = kind.strip().strip("'\"")
         event["class"] = kind if kind in TOKENS["exception"].split() else "filtered"
@@ -1375,23 +1473,23 @@ def incident(text):
                 reason_fields(value[1:-1] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else "")
             )
         if throws and throws[0][0] == pos + 1 and (not throws[0][1] or throws[0][1] == proc):
-            event.update(first_throw(lines[pos + 2 : pos + 258]))
+            event.update(first_throw(lines[pos + 2 : pos + 258], proc))
         elif throws:
-            ambiguous = True
+            ambiguity.append("detached-throw")
         if sites and (sites[0][0] != pos - 1 or sites[0][1] != proc):
-            ambiguous = True
-    if sites and not ambiguous:
-        raw = sites[0][3]
-        symbol, _, location = raw.partition(", ")
-        name, _, number = location.rsplit("/", 1)[-1].partition(":")
-        stem, _, ext = name.partition(".")
-        site = [safe_symbol(symbol)]
-        if (name in SWIFT_FILES or stem in SYSTEM_NAMES and ext in ("m", "mm", "swift", "h")) and re.fullmatch(
-            "[1-9][0-9]{0,4}", number
-        ):
-            site.extend([name, int(number)])
-        event["site"] = site
-    event["state"] = "ambiguous" if ambiguous else "single"
+            ambiguity.append("detached-site")
+    if sites:
+        # This sample observation is independent of attribution to an exception.
+        site = assertion_site(sites[0][2])
+        if len(sites) == 32 or any(row[2] != sites[0][2] for row in sites[1:]):
+            ambiguity.append("conflict")
+        elif not ambiguity:
+            event["site"] = site
+        elif site != ["filtered"]:
+            event["observedSite"] = site
+    if ambiguity:
+        event["ambiguity"] = ambiguity
+    event["state"] = "ambiguous" if ambiguity else "single"
     return event
 
 
@@ -1491,10 +1589,7 @@ def observations(doc, kind, target, expected, selection):
                 ident = expected[index - 1] + "()"
                 paired = ident.startswith(("PairingTests/testEmptyWorkActions", "PairingTests/testOfflinePaired"))
                 crash = "host-crash" in row["signals"] and not paired
-                wait = paired and (
-                    "wait" in row["signals"] or (row.get("file") == "PairingTests.swift" and row.get("line") == 120)
-                )
-                selection.append((0 if crash else 1, index, ident, wait))
+                selection.append((0 if crash else 1, index, ident, paired))
             elif not selection:
                 selection.append(None)
         if not summary and depth < 8:
@@ -1521,7 +1616,8 @@ def activity_steps(raw):
                 for role, pattern in (
                     ("quiescence", r"quiescen|wait for .{0,80} to idle|wait for .{0,80} to settle"),
                     ("foreground", r"foreground"),
-                    ("launch", r"^(?:launch|open|start)\b"),
+                    ("test-start", r"^start test\b"),
+                    ("launch", r"^(?:launch|open)\b"),
                     ("wait", r"^wait|waitforexistence"),
                 ):
                     if re.search(pattern, title[:256], re.I):
@@ -1687,9 +1783,10 @@ def run_target(work, config, phone, target, expected, seconds):
         elif choices:
             best = choices[0]
             safe = extra_read(bundle, target, best[1:3])
-            wait = next((item for item in choices if item[3]), None)
-            if safe and wait and best[0] == 0:
-                safe = extra_read(bundle, target, wait[1:3], activities=True)
+            for paired in (True, False):
+                case = next((item for item in choices if item[3] == paired), None)
+                if safe and case:
+                    safe = extra_read(bundle, target, case[1:3], activities=True)
     return first, safe
 
 
