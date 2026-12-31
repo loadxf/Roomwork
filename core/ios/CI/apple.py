@@ -39,24 +39,26 @@ INVENTORY_SECONDS = 120
 POST_INVENTORY_SECONDS = 335
 TEST_SECONDS = 765
 RESULT_SECONDS = 20
-HOSTED_FLOOR = 120 + 2 * RESULT_SECONDS + 10
+UI_RESERVE = 2 * RESULT_SECONDS + 20
+UI_FLOOR = 120 + UI_RESERVE
 SIMULATOR_CHECK_SECONDS = 45
+HOSTED_RESERVE = 2 * RESULT_SECONDS + SIMULATOR_CHECK_SECONDS + 15 + UI_FLOOR
 BOOT_RESERVE = 5
 UI = "RoomworkUITests"
 HOSTED = "RoomworkTests"
-TARGETS = (UI, HOSTED)
+TARGETS = (HOSTED, UI)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "9ee727fb3ff48761533d57c3bdd6da20baa3f2a5"
-PARENT_MANIFEST = "43ff996142c8b0cdd358abc778786bc5801eb74b1cdfcc8409dff1326462b696"
+PARENT = "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a"
+PARENT_MANIFEST = "69fc37084d53d501106c48459af183184c5696896d4907a1a5007dae1d5b584b"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "8a65e504f68c7699ef864520c2f3c32e90d4337a1ec99778732489d8592c2340",
-    "core/ios/CI/apple.py": "8a243b31e1decf234bf64b3ed1a6e4f3cadcce64838c164c4a30545bd1fd6150",
-    "core/ios/RoomworkUITests/PairingTests.swift": "7bcd17cb4ec1463df21ceed9dea6c2ef47292fb15983c13258e700233974830d",
+    ".github/workflows/roomwork-ios.yml": "5b3e613f113ee549612d358644935437522c2aea4421fa22c320cb85e1a7bf8a",
+    "core/ios/CI/apple.py": "9fe21c4a62c47b11214a8af5f4cb23faa097f59960cec66f74c095e194398cec",
+    "core/ios/RoomworkUITests/PairingTests.swift": "b0943271bebb6ab7266f3d1b4700a16c48708c248b42cf979201e67cafece5c9",
 }
-SLOT_SHA256 = "40485352af52facb7d513a24c323e61f6d5b58edb4331d76b1b2e9e5a4d9df3f"
+SLOT_SHA256 = "8ec3ad3264a12e4a55b7f5a301d57f04e75857deb765edfa0dbffdf46c0635b1"
 
 
 TEXT_SIGNALS = {
@@ -106,6 +108,7 @@ FAILURE_REASONS = {
     "Insufficient time to confirm simulator readiness before launch": "boot-budget",
     "Diagnostic deadline reached. Teardown time reserved.": "deadline",
     "Build deadline exceeded": "build-timeout",
+    "No build budget left before diagnostics": "deadline",
     "Simulator signature is not identity-free ad hoc": "signature",
     "Missing Simulator resource seal": "signature",
     "Inconsistent Debug host seal": "signature",
@@ -161,6 +164,10 @@ def require(test, message):
         raise DiagnosticFailure(message)
 
 
+class BudgetExhausted(DiagnosticFailure):
+    """The shared clock prevented a launch. No command was started."""
+
+
 class CommandTimeout(DiagnosticFailure):
     """Keep the timeout distinct from a nonzero command exit without parsing stderr."""
 
@@ -171,9 +178,10 @@ def stage(name, limit=None):
     detail = "" if limit is None else f" limit={limit}s"
     print(f"Phase {name} start{detail}", flush=True)
     status = "failed"
+    verdict = {}
     try:
-        yield
-        status = "passed"
+        yield verdict
+        status = verdict.get("status", "passed")
     except (CommandTimeout, subprocess.TimeoutExpired):
         status = "timeout"
         raise
@@ -231,7 +239,8 @@ def capture(*args, timeout=30):
         require(args[0] in {"xcodebuild", "git", "xcrun"}, "Unexpected Apple build command")
     if capture_end is not None:
         timeout = min(timeout, int(capture_end - time.monotonic()))
-        require(timeout > 0, "Diagnostic deadline reached. Teardown time reserved.")
+        if timeout <= 0:
+            raise BudgetExhausted("Diagnostic deadline reached. Teardown time reserved.")
     label = args[1] if args[0] == "xcrun" else args[0]
     operation = args[2] if label == "simctl" else label
     try:
@@ -280,7 +289,7 @@ def choose_phone(inventory):
 
 
 def simulator_inventory(deadline):
-    remaining = max(0, int(deadline - time.time()))
+    remaining = max(0, int(deadline - time.monotonic()))
     limit = max(0, min(INVENTORY_SECONDS, remaining - POST_INVENTORY_SECONDS))
     print(f"Simulator inventory start limit={limit}s build_remaining={remaining}s", flush=True)
     started = time.monotonic()
@@ -289,7 +298,7 @@ def simulator_inventory(deadline):
         require(limit > 0, "insufficient build time")
         raw = capture("xcrun", "simctl", "list", "-j", timeout=limit)
         selected = choose_phone(json.loads(raw, object_pairs_hook=unique_fields))
-        require(deadline - time.time() >= POST_INVENTORY_SECONDS, "insufficient build time")
+        require(deadline - time.monotonic() >= POST_INVENTORY_SECONDS, "insufficient build time")
         status = "ready"
         return selected
     except DiagnosticFailure as error:
@@ -304,13 +313,13 @@ def simulator_inventory(deadline):
         raise DiagnosticFailure("Simulator inventory: malformed response") from None
     finally:
         elapsed = time.monotonic() - started
-        remaining = max(0, int(deadline - time.time()))
+        remaining = max(0, int(deadline - time.monotonic()))
         print(f"Simulator inventory {status} elapsed={elapsed:.1f}s build_remaining={remaining}s", flush=True)
 
 
 def prepare(work):
     work.mkdir()
-    deadline = time.time() + BUILD_SECONDS
+    deadline = capture_end if capture_end is not None else time.monotonic() + BUILD_SECONDS
     (work / "deadline").write_text(str(deadline))
     sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch("[a-f0-9]{40}", sha) and capture("git", "rev-parse", "HEAD") == sha, "Wrong revision")
@@ -523,13 +532,12 @@ def xcode(work, name, destination, *args):
 
 
 def run_xcode(work, name, command, deadline, expected=()):
-    started = time.time()
     tick = time.monotonic()
-    remaining = int(deadline - started)
     if capture_end is not None:
-        remaining = min(remaining, int(capture_end - tick))
+        deadline = min(deadline, capture_end)
+    remaining = deadline - tick
     require(remaining > 0, "No build budget left before diagnostics")
-    print(f"Xcode phase={name} build_remaining={remaining}s", flush=True)
+    print(f"Xcode phase={name} build_remaining={remaining:g}s", flush=True)
 
     run = subprocess.Popen(
         command,
@@ -540,17 +548,20 @@ def run_xcode(work, name, command, deadline, expected=()):
         cwd=work / "source/core/ios",
     )
     finished = False
-    limit = max(0, min(int(deadline - time.time()), remaining - int(time.monotonic() - tick)))
+    timeout_error = None
+    limit = max(0, deadline - time.monotonic())
     tail = bytearray()
     markers = MarkerStream(name) if name in TARGETS else None
     try:
         raw = read_pipe(run.stdout, limit, tail, markers) if markers else read_pipe(run.stdout, limit, tail)
-        run.wait(timeout=max(0, min(deadline - time.time(), remaining - (time.monotonic() - tick))))
+        run.wait(timeout=max(0, deadline - time.monotonic()))
+        if time.monotonic() > deadline:
+            raise CommandTimeout("Output deadline exceeded")
 
         finished = True
     except (CommandTimeout, subprocess.TimeoutExpired):
         print(
-            f"{name} timed out wait_limit={limit}s elapsed={time.monotonic() - tick:.1f}s build_remaining={max(0, int(deadline - time.time()))}s",
+            f"{name} timed out wait_limit={limit:g}s elapsed={time.monotonic() - tick:.1f}s build_remaining={max(0, int(deadline - time.monotonic()))}s",
             flush=True,
         )
         if name == "simulator-build" and (work / "boot-pending").is_file():
@@ -559,11 +570,14 @@ def run_xcode(work, name, command, deadline, expected=()):
             terminal_evidence(name, bytes(tail), expected)
         print(last_work(bytes(tail)), flush=True)
 
-        raise CommandTimeout("Build deadline exceeded" if name == "simulator-build" else "Test timeout") from None
+        timeout_error = CommandTimeout("Build deadline exceeded" if name == "simulator-build" else "Test timeout")
+        raise timeout_error from None
     finally:
         if not finished:
             stopped = time.monotonic()
             reaped = secondary("Child teardown", lambda: reap_group(run))
+            if timeout_error is not None:
+                timeout_error.reaped = reaped
             print(
                 "Xcode child="
                 + ("reaped" if reaped else "unconfirmed")
@@ -579,6 +593,11 @@ def run_xcode(work, name, command, deadline, expected=()):
                 evidence(UI, "stream", "", index=6, send=markers.send)
             for ordinal, refusal in markers.captures.items():
                 evidence(UI, "stream", "", capture=[ordinal, *refusal])
+                detail = markers.keyboards.get(ordinal)
+                if detail and detail[:2] == refusal:
+                    evidence(UI, "stream", "", keyboard=[ordinal, *detail])
+            for index, timing in markers.timings.items():
+                evidence(UI, "stream", "", index=index, timing=timing)
         if markers and markers.records:
             evidence(name, "stream", "", markers=markers.records)
     if run.returncode:
@@ -592,7 +611,7 @@ def run_xcode(work, name, command, deadline, expected=()):
             os.killpg(run.pid, 0)
         except ProcessLookupError:
             break
-        left = min(settle - time.monotonic(), deadline - time.time())
+        left = settle - time.monotonic()
         if left <= 0 or attempt == 5:
             # This group still belongs to our new session. Never advance after forced teardown.
             secondary("Child teardown", lambda: reap_group(run))
@@ -638,7 +657,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "22",
+        "GITHUB_RUN_NUMBER": "23",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -661,7 +680,7 @@ def reviewed_slot():
     sha = os.environ.get("GITHUB_SHA", "")
     return (
         bool(re.fullmatch("[a-f0-9]{40}", sha))
-        and sha != PARENT
+        and sha not in (PARENT, "9ee727fb3ff48761533d57c3bdd6da20baa3f2a5", "0" * 40)
         and sha == os.environ.get("GITHUB_WORKFLOW_SHA")
         and all(os.environ.get(key) == value for key, value in expected.items())
     )
@@ -691,6 +710,12 @@ def checkout_names():
 
 def bound_inputs(names, root=None):
     if len(names) != 34 or sha256("".join(name + "\n" for name in names).encode()).hexdigest() != INPUT_NAMES_SHA256:
+        return False
+    if set(PRIOR_RECIPES) != {
+        ".github/workflows/roomwork-ios.yml",
+        "core/ios/CI/apple.py",
+        "core/ios/RoomworkUITests/PairingTests.swift",
+    }:
         return False
     manifest = sha256()
     prior = sha256()
@@ -766,7 +791,7 @@ def host_inventory(root):
 
 def verify_host_view(work, bundle, reported):
     require(
-        reviewed_slot() and int(float((work / "deadline").read_text()) - time.time()) > BOOT_RESERVE,
+        reviewed_slot() and int(float((work / "deadline").read_text()) - time.monotonic()) > BOOT_RESERVE,
         "Hosted verification outside reviewed slot or boot budget",
     )
     require(bundle == work / "DerivedData/Build/Products/Debug-iphonesimulator/Roomwork.app", "Wrong Debug host")
@@ -974,7 +999,14 @@ def result_count(value):
     return value
 
 
-def summary_passed(summary, phone, count):
+def case_identifiers(target, key):
+    return key, target + "/" + key, target + "." + key
+
+
+ROW_IDENTITY = ("targetName", "testIdentifierString", "testIdentifier", "nodeIdentifier")
+
+
+def summary_passed(summary, phone, count, *, expected=(), target=None, verified=None):
     devices = summary["devicesAndConfigurations"]
     check(type(devices) is list and len(devices) <= 1, "configuration")
     if devices:
@@ -989,20 +1021,45 @@ def summary_passed(summary, phone, count):
         print("Failure text hints=" + (",".join(hints) or "none"), flush=True)
     check(devices, "empty-configuration")
     config = devices[0]
-    check(config.get("result", "Passed") == "Passed", "configuration-outcome")
+    result = "Failed" if failed else "Passed"
+    check(config.get("result", result) == result, "configuration-outcome")
+    check(total == count and passed + failed == total and skipped == 0, "total")
     for record in (summary, config):
-        for key in (
-            "expectedFailures",
-            "failedTests",
-            "skippedTests",
-            "unknownTests",
-            "repeatedTests",
-            "unexpectedFailures",
-        ):
+        for key in ("expectedFailures", "skippedTests", "unknownTests", "repeatedTests", "unexpectedFailures"):
             check(result_count(record.get(key, 0)) == 0, "nonpass")
-        for key in ("passedTests", "totalTestCount"):
-            check(result_count(record.get(key, count)) == count, "total")
-    check(summary["result"] == "Passed" and not failures and counts == [count, count, 0, 0], "outcome")
+        for key, value in (("passedTests", passed), ("failedTests", failed), ("totalTestCount", count)):
+            check(result_count(record.get(key, value)) == value, "total")
+    check(summary["result"] == result and bool(failures) == bool(failed), "outcome")
+    if verified is not None:
+        for record in (summary, config):
+            check(record.get("targetName", target) == target, "target")
+        rows = defaultdict(list)
+        for failure in failures:
+            label = failure["testIdentifierString"]
+            check(type(label) is str and type(failure["failureText"]) is str and failure["failureText"], "failures")
+            index = case_index(label, target, expected)
+            check(index, "identifier")
+            aliases = case_identifiers(target, expected[index - 1])
+            check(failure.get("targetName", target) == target, "target")
+            for key in ("testIdentifierString", "testIdentifier", "nodeIdentifier"):
+                if key not in failure:
+                    continue
+                value = failure[key]
+                # A numeric TestFailure ID has no case semantics. The textual ID is mandatory.
+                if key == "testIdentifier" and type(value) is int:
+                    check(value >= 0, "identifier")
+                else:
+                    check(type(value) is str and value.removesuffix("()") in aliases, "identifier")
+            rows[index].append(failure)
+        if len(failures) > len(rows):
+            print(f"Failure rows={len(failures)} cases={len(rows)}", flush=True)
+        for same in rows.values():
+            # One execution has one identity. A repeated text could be a repeated record.
+            check(len({tuple(row.get(key) for key in ROW_IDENTITY) for row in same}) == 1, "row-identity")
+            check(len({row["failureText"] for row in same}) == len(same), "duplicate")
+        check(len(rows) == failed, "failures")
+        verified["summary"] = {index: len(same) for index, same in rows.items()}
+    check(not failed, "nonpass")
 
 
 def children(node):
@@ -1014,6 +1071,7 @@ def children(node):
 def tree_evidence(tree, phone, target, expected):
     # Missing evidence cannot pass, but must not hide a contradictory identity elsewhere.
     empty = False
+    check(tree.get("targetName", target) == target, "target")
     if "devices" in tree:
         devices = tree["devices"]
         check(type(devices) is list and len(devices) <= 1, "destination")
@@ -1024,18 +1082,21 @@ def tree_evidence(tree, phone, target, expected):
     if "testPlanConfigurations" in tree:
         configs = tree["testPlanConfigurations"]
         check(type(configs) is list and len(configs) <= 1, "configuration")
+        check(not configs or type(configs[0]) is dict, "configuration")
         empty |= not configs
     owners = {key.split("/")[0] for key in expected}
     found = set()
-    bad = []
+    bad = {}
     failures = 0
     hints = set()
 
     def test_children(node):
         nonlocal failures
+        check(node.get("targetName", target) == target, "target")
         rows = []
         for child in children(node):
             if isinstance(child, dict) and child.get("nodeType") == "Failure Message" and not children(child):
+                check(child.get("targetName", target) == target, "target")
                 failures += 1
                 text = child.get("name")
                 if failures <= 32 and isinstance(text, str):
@@ -1084,7 +1145,7 @@ def tree_evidence(tree, phone, target, expected):
             check(len(parts) >= 2, "owner")
             owner = parts[-2].removeprefix(target + ".")
         key = owner + "/" + method
-        qualified = (key, target + "/" + key, target + "." + key)
+        qualified = case_identifiers(target, key)
         labels = (
             method,
             *qualified,
@@ -1094,17 +1155,20 @@ def tree_evidence(tree, phone, target, expected):
             f"-[{target}.{owner} {method}]",
         )
         check(key in expected and identifier in (method, *qualified) and label in labels, "identifier")
+        for field in ("testIdentifierString", "testIdentifier"):
+            if field in node:
+                check(type(node[field]) is str and node[field].removesuffix("()") in qualified, "identifier")
         check(key not in found, "duplicate")
         found.add(key)
         check(not {"repetitions", "retries", "iterations"}.intersection(node), "repeat")
         if node.get("result") != "Passed":
-            bad.append(expected.index(key) + 1)
+            bad[expected.index(key) + 1] = node
         if test_children(node):
             unsupported += 1
     return found, bad, failures, hints, unsupported, bundles, empty, parents_passed
 
 
-def tree_passed(tree, phone, target, expected):
+def tree_passed(tree, phone, target, expected, *, verified=None):
     found, bad, failures, hints, unsupported, bundles, empty, parents_passed = tree_evidence(
         tree, phone, target, expected
     )
@@ -1114,12 +1178,41 @@ def tree_passed(tree, phone, target, expected):
     if unsupported:
         print(f"Unsupported case children={unsupported}", flush=True)
         raise ResultError("case-children")
-    check(not bad, "case-outcome")
-    check(not failures, "failure-message")
+    if verified is not None and bad:
+        # A genuine failed case is distinguishable from an incomplete or inconsistent result.
+        def failed_node(node):
+            result = node.get("result")
+            if node["nodeType"] == "Test Case":
+                check(result in ("Passed", "Failed"), "case-outcome")
+                messages = children(node)
+                check(bool(messages) == (result == "Failed"), "failure-message")
+                for message in messages:
+                    check(type(message.get("name")) is str and message["name"], "failure-message")
+                return result == "Failed"
+            rows = children(node)
+            check(rows and all(child["nodeType"] != "Failure Message" for child in rows), "failure-message")
+            # Evaluate every child, including siblings after the first failure.
+            outcomes = [failed_node(child) for child in rows]
+            aggregate = "Failed" if any(outcomes) else "Passed"
+            check(node.get("result", aggregate) == aggregate, "parent-outcome")
+            return aggregate == "Failed"
+
+        check(failed_node(tree["testNodes"][0]), "parent-outcome")
+        # Several rows are several assertions only if the one node of that case holds as many different messages.
+        for index, rows in verified.get("summary", {}).items():
+            messages = [message["name"] for message in children(bad.get(index, {}))]
+            check(rows == 1 or rows == len(messages) == len(set(messages)), "failure-rows")
+    else:
+        check(not bad, "case-outcome")
+        check(not failures, "failure-message")
+        check(parents_passed or not bundles, "parent-outcome")
     check(bundles, "empty-plan")
     check(not empty, "empty-evidence")
-    check(parents_passed, "parent-outcome")
     check(found == set(expected), "missing")
+    if verified is not None:
+        check(tree.get("devices"), "destination")
+        verified["tests"] = set(bad)
+    check(not bad, "case-outcome")
 
 
 # Diagnostic matches are observations only. No captured string becomes a verdict or a command.
@@ -1227,9 +1320,10 @@ def snapshot(text, index):
     return None
 
 
-# Match PairingTests.CaptureStage and CaptureGuard. Stages 2 and 3 share owned().
-OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 35)})
+# Match PairingTests.CaptureStage and CaptureGuard. Stages 2 and 3 share owned() and the trees around the shot.
+OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 45)})
 CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
+KEYBOARD_CODES = range(35, 43)
 
 
 COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
@@ -1237,7 +1331,7 @@ COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
 
 def send_failure(line):
     # Only a complete terminal observation. -4097 in both positions means no usable pair.
-    if not re.fullmatch(rf"RWSEND:6:(?:[1-9]|1[0-7]):[0-4]:[01]{{4}}:{COORDINATE}(?:,{COORDINATE}){{3}}", line):
+    if not re.fullmatch(rf"RWSEND:6:(?:[1-9]|1[0-9]|2[0-3]):[0-4]:[01]{{4}}:{COORDINATE}(?:,{COORDINATE}){{3}}", line):
         return None
     reason, swipes, flags, bounds = line.partition("RWSEND:6:")[2].split(":")
     values = list(map(int, bounds.split(",")))
@@ -1257,8 +1351,22 @@ class MarkerStream:
         self.send = None
         self.seen_send = False
         self.seen = set()
-        self.capture_count = 0
+        self.keyboards = {}
+        self.timings = {}
+        self.counts = Counter()
         self.pending = b""
+
+    def record(self, kind, rows, index, values, capacity):
+        if self.counts[kind] > capacity:
+            return
+        self.counts[kind] += 1
+        if self.counts[kind] > capacity:
+            rows.clear()
+        elif (kind, index) in self.seen:
+            rows.pop(index, None)
+        else:
+            self.seen.add((kind, index))
+            rows[index] = values
 
     def feed(self, block):
         if self.target != UI and len(self.records) >= 48:
@@ -1271,26 +1379,34 @@ class MarkerStream:
             line = raw.decode(errors="replace").removesuffix("\r")
             if self.target == UI:
                 prefix = PREFIX.match(line)
-                if re.search(r"RW(?:CAP|SEND|RECT|UI):[0-9]", prefix[0]):
+                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|TIME):[0-9]", prefix[0]):
                     continue
                 line = line[prefix.end() :]
+                if line.startswith(("RWKEY:", "RWTIME:")) and not NUMERIC_PREFIX.fullmatch(prefix[0]):
+                    continue
             if self.target == UI and line.startswith("RWSEND:"):
                 if data := send_failure(line):
                     self.send = None if self.seen_send else data
                     self.seen_send = True
                 continue
             if self.target == UI and line.startswith("RWCAP:"):
-                if self.capture_count <= 9 and re.fullmatch(r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line):
-                    ordinal, stage, reason = map(int, line.partition("RWCAP:")[2].split(":"))
-                    if reason in CAPTURE_CODES[stage]:
-                        self.capture_count += 1
-                        if self.capture_count > 9:
-                            self.captures.clear()
-                        elif ordinal in self.seen:
-                            self.captures.pop(ordinal, None)
-                        else:
-                            self.seen.add(ordinal)
-                            self.captures[ordinal] = [stage, reason]
+                if re.fullmatch(r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line):
+                    ordinal, stage, reason = map(int, line[6:].split(":"))
+                    if reason in CAPTURE_CODES[stage] and (reason not in KEYBOARD_CODES or ordinal in (7, 9)):
+                        self.record("capture", self.captures, ordinal, [stage, reason], 9)
+                continue
+            if self.target == UI and line.startswith("RWKEY:"):
+                if re.fullmatch(rf"RWKEY:[79]:[23]:(?:1[15]|3[5-9]|4[0-2]):{COORDINATE}(?:,{COORDINATE}){{15}}", line):
+                    _, ordinal, stage, reason, values = line.split(":")
+                    coords = list(map(int, values.split(",")))
+                    if all(-4097 <= n <= 4096 for n in coords):
+                        self.record("key", self.keyboards, int(ordinal), [int(stage), int(reason), *coords], 2)
+                continue
+            if self.target == UI and line.startswith("RWTIME:"):
+                if re.fullmatch(r"RWTIME:[1-9](?::(?:0|[1-9][0-9]{0,6})){3}", line):
+                    index, elapsed, reveal, capture = map(int, line[7:].split(":"))
+                    if reveal + capture <= elapsed <= (BUILD_SECONDS + TEST_SECONDS) * 1000:
+                        self.record("time", self.timings, index, [elapsed, reveal, capture], 9)
                 continue
             if self.target == UI and re.fullmatch(rf"RWRECT:6:[12]:{COORDINATE}(?:,{COORDINATE}){{19}}", line):
                 step, values = line.split("RWRECT:6:")[1].split(":")
@@ -1427,6 +1543,12 @@ HEADER = re.compile(
     r"(Assertion fail(?:ure|ed) in |Terminating app due to uncaught exception |uncaught exception |First throw call stack:)(.*)"
 )
 PREFIX = re.compile(LOG_PREFIX)
+NUMERIC_PREFIX = re.compile(
+    r"[ \t]*(?:(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T])?[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:[+-][0-9:]{4,5}|Z)?[ \t]+)?"
+    r"(?:(?:RoomworkUITests-Runner|XCTRunner)\[[0-9]{1,12}(?::[0-9a-fA-F]{1,16})?\][ \t]+)?"
+    r"(?:\[(?:UI|Default|General)\][ \t]+)?"
+)
 FRAME = re.compile(r"([0-9]{1,3})\s+([\w.+?-]{1,80})\s+(?:0x[0-9a-fA-F]{1,16}|\?{3}|<redacted>)(?:\s+(.+))?", re.ASCII)
 
 
@@ -1727,10 +1849,9 @@ def activity_steps(raw):
 
 
 def extra_read(bundle, target, choice, activities=False):
-    # Charge optional reads only to slack after both mandatory verdicts. Preserve the
-    # hosted command, both result decodes, inventory, teardown and scheduling margins.
+    # Protect the simulator transition, second target, reads and teardown.
     source = "activities" if activities else "details" if choice else "console"
-    reserve = 245 if target == UI else 15
+    reserve = UI_FLOOR + SIMULATOR_CHECK_SECONDS + 15 if target == HOSTED else 15
     if capture_end is None or capture_end - time.monotonic() < reserve + 12:
         print(f"Optional {source}=budget", flush=True)
         return True
@@ -1771,7 +1892,7 @@ def extra_read(bundle, target, choice, activities=False):
     return status != "teardown"
 
 
-def read_result(kind, bundle, phone, target, expected, selection=None):
+def read_result(kind, bundle, phone, target, expected, selection=None, verified=None):
     try:
         raw = capture(
             "xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(bundle), timeout=RESULT_SECONDS
@@ -1780,9 +1901,9 @@ def read_result(kind, bundle, phone, target, expected, selection=None):
         if selection is not None and type(doc) is dict:
             observations(doc, kind, target, expected, selection)
         if kind == "summary":
-            summary_passed(doc, phone, len(expected))
+            summary_passed(doc, phone, len(expected), expected=expected, target=target, verified=verified)
         else:
-            tree_passed(doc, phone, target, expected)
+            tree_passed(doc, phone, target, expected, verified=verified)
     except ResultError as error:
         return str(error)
     except CommandTimeout as error:
@@ -1821,58 +1942,51 @@ def run_target(work, config, phone, target, expected, seconds):
         "test-without-building",
     ]
     command_status = "passed"
-    safe = True
+    readable = True
     try:
-        run_xcode(work, target, command, time.time() + seconds, expected)
-    except CommandTimeout:
+        deadline = time.monotonic() + seconds
+        if capture_end is not None:
+            deadline = min(deadline, capture_end - (UI_RESERVE if target == UI else HOSTED_RESERVE))
+        run_xcode(work, target, command, deadline, expected)
+    except CommandTimeout as error:
         command_status = "timeout"
-        safe = False
+        readable = getattr(error, "reaped", False)
     except DiagnosticFailure as error:
         print(failure_outcome(error), flush=True)
-        safe = error.operation == "xcodebuild" and valid_exit(error.status) and error.status > 0
-        command_status = "exit" if safe else "unsafe"
+        readable = error.operation == "xcodebuild" and valid_exit(error.status) and error.status > 0
+        command_status = "exit" if readable else "unsafe"
+        exit_code = error.status
     except (OSError, ValueError, subprocess.SubprocessError):
         command_status = "unavailable"
-        safe = False
+        readable = False
     print(f"Target {target} command={command_status} expected={len(expected)}", flush=True)
     if not bundle.is_dir() or bundle.is_symlink() or bundle.resolve() != bundle:
         print("Result bundle=absent-or-unsafe", flush=True)
-        return (
-            "no-bundle" if command_status == "passed" else command_status,
-            safe and not bundle.is_symlink() and not bundle.exists(),
-        )
+        return ("no-bundle" if command_status == "passed" else command_status), False
+    if not readable:
+        return command_status, False
     first = command_status
     selection = []
-    readable = safe
+    verified = {}
     for kind in ("summary", "tests"):
-        status = read_result(kind, bundle, phone, target, expected, selection)
+        status = read_result(kind, bundle, phone, target, expected, selection, verified)
         print(f"Result {kind}={status}", flush=True)
-        if kind == "summary" and status == "nonpass" and not selection:
-            selection.append(None)
-        if status in {
-            "destination",
-            "target",
-            "owner",
-            "identifier",
-            "suite",
-            "configuration",
-            "root",
-            "bundle-count",
-            "node-type",
-            "children",
-            "duplicate",
-            "repeat",
-            "teardown",
-        }:
-            safe = False
-            if status != "suite":
-                readable = False
         if first == "passed":
             first = status
-    if selection and first != "passed" and readable and (safe or target == HOSTED):
+        if status == "teardown":
+            return first, False
+    safe = (
+        verified.keys() == {"summary", "tests"}
+        and verified["tests"] == set(verified["summary"])
+        and (
+            (command_status == "passed" and not verified["tests"])
+            or (command_status == "exit" and exit_code == 65 and bool(verified["tests"]))
+        )
+    )
+    if selection and first != "passed" and safe:
         choices = sorted(item for item in selection if item)
         if target == HOSTED:
-            safe = extra_read(bundle, target, None) and safe
+            safe = extra_read(bundle, target, None)
         elif choices:
             best = choices[0]
             safe = extra_read(bundle, target, best[1:3])
@@ -1968,7 +2082,7 @@ def build(work):
         verify_debug(bundle, loads)
         identity = product_identity(work)
     deadline = float((work / "deadline").read_text())
-    remaining = int(deadline - time.time())
+    remaining = int(deadline - time.monotonic())
     pending = work / "boot-pending"
     require(pending.read_text() == phone, "Simulator selection changed before boot confirmation")
     limit = min(270, remaining - BOOT_RESERVE)
@@ -1976,7 +2090,7 @@ def build(work):
     print(f"Confirming iPhone readiness after Debug build limit={limit}s", flush=True)
     with stage("boot-confirm", limit):
         capture("xcrun", "simctl", "bootstatus", phone, "-b", timeout=limit)
-    remaining = int(deadline - time.time())
+    remaining = int(deadline - time.monotonic())
     print(f"iPhone boot confirmed. Build time remaining={max(0, remaining)}s", flush=True)
 
     check_inputs(work)
@@ -1986,7 +2100,7 @@ def build(work):
 
 def simulator_check(phone, end):
     # Charge all post-verdict identity checks before sizing this single probe.
-    limit = min(SIMULATOR_CHECK_SECONDS, int(end - time.monotonic()) - HOSTED_FLOOR)
+    limit = min(SIMULATOR_CHECK_SECONDS, int(end - time.monotonic()) - UI_FLOOR)
     with stage("simulator-check", max(0, limit)):
         require(limit > 0, "Diagnostic deadline reached. Teardown time reserved.")
         raw = capture("xcrun", "simctl", "list", "devices", "-j", timeout=limit)
@@ -2004,16 +2118,14 @@ def simulator_check(phone, end):
             require(states == ["Booted"], "Unexpected simulator")
         except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise DiagnosticFailure("Unexpected simulator") from None
-        require(end - time.monotonic() >= HOSTED_FLOOR, "Diagnostic deadline reached. Teardown time reserved.")
+        require(end - time.monotonic() >= UI_FLOOR, "Diagnostic deadline reached. Teardown time reserved.")
 
 
 def target_seconds(target, left):
-    reserve = 2 * RESULT_SECONDS + 10
-    if target == UI:
-        reserve += HOSTED_FLOOR + SIMULATOR_CHECK_SECONDS + 15
-        # Only unused build time can extend visual coverage.
-        return min(480 + min(180, max(0, left - TEST_SECONDS)), left - reserve)
-    return min(300, left - reserve)
+    # 40s reads, 45s transition, 15s checks/reaping and the whole second floor.
+    if target == HOSTED:
+        return min(240, left - HOSTED_RESERVE)
+    return left - UI_RESERVE
 
 
 def validate(work, phone, identity, end):
@@ -2030,9 +2142,11 @@ def validate(work, phone, identity, end):
             )
             seconds = target_seconds(target, int(end - time.monotonic()))
             require(seconds >= 120, "Diagnostic deadline reached. Teardown time reserved.")
-            with stage(target + "-collection", seconds):
+            with stage(target + "-collection", seconds) as phase:
                 started.add(target)
                 status, safe = run_target(work, config, phone, target, expected[target], seconds)
+                if status != "passed":
+                    phase["status"] = "timeout" if status == "timeout" else "failed"
                 if first == "passed" and status != "passed":
                     first = status
                     print(f"First failure target={target} reason={first}", flush=True)
@@ -2042,7 +2156,7 @@ def validate(work, phone, identity, end):
                 reviewed_slot() and (work / "destination").read_text() == phone and product_identity(work) == identity,
                 "XCTest identity changed",
             )
-            if target == UI:
+            if target == HOSTED:
                 require(safe, "Unsafe test continuation")
                 simulator_check(phone, end)
             elif not safe:
@@ -2181,6 +2295,7 @@ FRAME_REASONS = frozenset(
         "frame-type",
         "frame-read",
         "frame-timeout",
+        "frame-tool",
     }
 )
 
@@ -2481,7 +2596,7 @@ def frame_ids(items, method):
     selected = {}
     for item in items:
         name = item.get("name", {}).get("_value")
-        # System activities also contain automatic screenshots. Never export those.
+        # System activities also contain automatic screenshots. Never select those.
         if name not in SCREENS:
             continue
         check(SCREENS[name] == method and name not in selected, "frame-name")
@@ -2554,7 +2669,12 @@ def frame_bytes(path, remaining):
     return data
 
 
+def frame_time():
+    check(capture_end is None or time.monotonic() < capture_end, "frame-deadline")
+
+
 def screens(work):
+    frame_time()
     bundle = work / (UI + ".xcresult")
     check(bundle.resolve() == bundle and bundle.is_dir(), "frame-result")
     raw = work / "selected"
@@ -2562,7 +2682,16 @@ def screens(work):
 
     def get(*args):
         command = args if args and args[0] == "test-results" else ("object", "--legacy", "--format", "json", *args)
-        data = capture("xcrun", "xcresulttool", "get", *command, "--path", str(bundle), timeout=5)
+        frame_time()
+        try:
+            data = capture("xcrun", "xcresulttool", "get", *command, "--path", str(bundle), timeout=5)
+        except BudgetExhausted:
+            raise ResultError("frame-deadline") from None
+        except (CommandTimeout, subprocess.TimeoutExpired):
+            raise ResultError("frame-timeout") from None
+        except (DiagnosticFailure, OSError, subprocess.SubprocessError):
+            raise ResultError("frame-tool") from None
+        frame_time()
         return json.loads(data, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
 
     # This phase runs even after validation failed. Re-establish identity from the
@@ -2605,6 +2734,8 @@ def screens(work):
     except (*errors, IndexError, RecursionError, OverflowError) as error:
         reason = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
         print(f"Synthetic selector reason={reason}", flush=True)
+        if reason == "frame-deadline":
+            raise
         raise ResultError("frame-provenance") from None
     for issue in sorted(issues):
         print(f"Synthetic selector reason={issue}", flush=True)
@@ -2616,6 +2747,7 @@ def screens(work):
         check(not path.exists() and not path.is_symlink(), "frame-existing")
         attempted.add(path.name)
         phase = "frame-export"
+        frame_time()
         try:
             capture(
                 "xcrun",
@@ -2633,37 +2765,47 @@ def screens(work):
                 str(path),
                 timeout=5,
             )
+            frame_time()
             phase = "frame-read"
             images[path.name] = frame_bytes(path, remaining)
+        except BudgetExhausted:
+            raise ResultError("frame-deadline") from None
         except errors as error:
+            frame_time()
             refused[name] = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
             continue
+        frame_time()
         remaining -= len(images[path.name])
     for ordinal, name in enumerate(SCREENS, 1):
         if name + ".png" not in images:
             reason = refused.get(name, "frame-missing")
             print(f"Synthetic rejected ordinal={ordinal} reason={reason}", flush=True)
-    print(f"Synthetic validated={len(images)} missing={len(SCREENS) - len(images)}", flush=True)
+    frame_time()
+    if not images:
+        print(f"Synthetic validated=0 missing={len(SCREENS)}", flush=True)
     check({p.name for p in raw.iterdir()} <= attempted, "frame-extra")
     check(images, "frame-selection")
     stage = work / "screens"
+    frame_time()
     stage.mkdir()
     for filename, data in images.items():
+        frame_time()
         try:
             with (stage / filename).open("xb") as f:
+                frame_time()
                 f.write(data)
+            frame_time()
             check(frame_bytes(stage / filename, len(data)) == data, "frame-copy")
+            frame_time()
         except errors as error:
             ordinal = tuple(SCREENS).index(Path(filename).stem) + 1
             reason = frame_reason(error, "frame-copy")
             print(f"Synthetic readback ordinal={ordinal} reason={reason}", flush=True)
             raise
-        print(f"Synthetic frame {filename} sha256={sha256(data).hexdigest()}", flush=True)
     check({p.name for p in stage.iterdir()} == images.keys(), "frame-extra")
-    check(capture_end is None or time.monotonic() < capture_end, "frame-deadline")
-    # Only this final readback authorizes upload. The evidence verdict stays independent.
-    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        output.write("validated=true\n")
+    frame_time()
+    # The checked frames stay on this runner. Only counts and reason codes are reported.
+    print(f"Synthetic validated={len(images)} missing={len(SCREENS) - len(images)}", flush=True)
     check(not issues and not refused and len(images) == len(SCREENS), "frame-incomplete")
 
 
@@ -2700,9 +2842,11 @@ def main(phase, work):
             prepare(work)
         with stage("build-and-boot"):
             phone, identity = build(work)
+            require(time.monotonic() <= capture_end, "Build deadline exceeded")
         capture_end += TEST_SECONDS
         with stage("native-tests"):
             validate(work, phone, identity, capture_end)
+            require(time.monotonic() <= capture_end, "Diagnostic deadline reached. Teardown time reserved.")
     finally:
         capture_end = None
 
@@ -2715,7 +2859,7 @@ def failure_outcome(error):
     fallback = "Diagnostic command failed. See fixed phase outcomes."
     if reason := frame_reason(error, None):
         return f"Diagnostic failure reason={reason}"
-    if type(error) not in (DiagnosticFailure, HostedAddition, CommandTimeout):
+    if type(error) not in (DiagnosticFailure, HostedAddition, CommandTimeout, BudgetExhausted):
         return fallback
     fields = vars(error)
     op, code, tags, limit = (fields.get(key) for key in ("operation", "status", "categories", "limit"))
@@ -2725,7 +2869,7 @@ def failure_outcome(error):
     if type(op) is not str or op not in OPERATIONS:
         return fallback
     if type(error) is CommandTimeout:
-        if type(limit) is int and 1 <= limit <= BUILD_SECONDS:
+        if type(limit) is int and 1 <= limit <= BUILD_SECONDS + TEST_SECONDS:
             return f"Diagnostic timeout operation={op} limit={limit}s"
         return fallback
     if (
