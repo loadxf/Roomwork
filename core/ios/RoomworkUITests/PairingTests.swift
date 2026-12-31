@@ -320,6 +320,69 @@ private struct DragTrack {
     descendants(tree)?.contains(where: match) == true
 }
 
+// Whether two snapshots are of the same control, wherever each of them shows it.
+@MainActor private func alike(_ one: XCUIElementSnapshot, _ other: XCUIElementSnapshot) -> Bool {
+    one.elementType == other.elementType && one.identifier == other.identifier && one.label == other.label
+}
+
+// How far a look at an ordinary page came. J24 told only the last of 17 looks, and of that one only that it ended early.
+private enum LookEnd: Int, Error, CaseIterable {
+    case whole = 0, noTree, largeTree, noPage, manyPages, noWindow, pageUnread, pageMoved, boardCount, boardUnread
+    case boardShape, noViewport, rowUnread, rowTwice, rowElsewhere, barsTwice
+}
+
+// The page of this app that a tree shows, and the window around it. J24 ended case 4 on a tree without exactly one scroll
+// and did not say what it held. A focused field can bring a scroll of its own, and so can a keyboard. Neither is a page.
+// Every other scroll competes with the page.
+private struct PageSearch {
+    struct Place {
+        let app, window, page: XCUIElementSnapshot
+    }
+
+    private static let names: Set = ["page", "work-page", "pm-page", "task-intake-page"]
+    private let app: XCUIElementSnapshot
+    private var scrolls = [(node: XCUIElementSnapshot, window: XCUIElementSnapshot?)]()
+    private var bars = false
+    // Scrolls with a page's name, with none, with another name, in a field, in a keyboard.
+    private(set) var counts = [0, 0, 0, 0, 0]
+
+    @MainActor init(_ app: XCUIElementSnapshot) {
+        self.app = app
+        for root in app.children { visit(root, in: root.elementType == .window ? root : nil, apart: nil) }
+    }
+
+    @MainActor private mutating func visit(_ node: XCUIElementSnapshot, in window: XCUIElementSnapshot?, apart given: Int?) {
+        var apart = given
+        switch node.elementType {
+        case .textField, .secureTextField, .searchField, .textView: apart = given ?? 3
+        case .keyboard: apart = given ?? 4
+        case .navigationBar, .tabBar: bars = true
+        case .scrollView:
+            let name = node.identifier
+            counts[given ?? (Self.names.contains(name) ? 0 : name.isEmpty ? 1 : 2)] += 1
+            if given == nil { scrolls.append((node, window)) }
+        default: break
+        }
+        // Only a window of the app itself counts. What a window inside another one holds has no known place.
+        for child in node.children { visit(child, in: child.elementType == .window ? nil : window, apart: apart) }
+    }
+
+    // The page that the caller named, or else the only scroll. The locked screen has a page without a name, and no bars.
+    @MainActor func page(_ name: String?) -> Result<Place, LookEnd> {
+        let found = scrolls.filter { name == nil || $0.node.identifier == name }
+        guard found.count < 2 else { return .failure(.manyPages) }
+        guard let only = found.first, Self.names.contains(only.node.identifier) || (only.node.identifier.isEmpty && !bars)
+        else { return .failure(.noPage) }
+        guard let window = only.window, window.frame.aligned.matches(app.frame.aligned) else { return .failure(.noWindow) }
+        return .success(Place(app: app, window: window, page: only.node))
+    }
+
+    // The same page as a live query, which has no match as soon as there are two.
+    @MainActor static func element(_ page: XCUIElementSnapshot, in app: XCUIApplication) -> XCUIElement {
+        page.identifier.isEmpty ? app.scrollViews.element : app.scrollViews.matching(identifier: page.identifier).element
+    }
+}
+
 // A typed frame shows one of two known screens. A type or an identifier alone says little about what sits under it, so
 // the page, the bars and the mark are each expected once, in their place, with the names the app gives them.
 private struct TypedHost {
@@ -476,6 +539,7 @@ final class PairingTests: XCTestCase {
     // The waiter pumps the main run loop. Only its main-loop timer reads XCTest state.
     @MainActor private func until(timeout: TimeInterval = 8, deadline: ContinuousClock.Instant? = nil,
                                   _ condition: @escaping @MainActor () -> Bool) -> Bool {
+        if let deadline, ContinuousClock.now >= deadline { return false }
         if condition() { return true }
         let ready = XCTestExpectation(description: "Fixture condition")
         let timer = Timer(timeInterval: 0.075, repeats: true) { timer in
@@ -593,6 +657,17 @@ final class PairingTests: XCTestCase {
         case disabled = 15, tooSmall = 16, draft = 17
         case noSnapshot = 18, staleGeometry = 19, invalidControl = 20, unsafeState = 21
         case windowIdentity = 22, readDeadline = 23
+        case noPage = 24, manyPages = 25, pageHost = 26
+
+        // What a tree without one page in one window means for the reveal, if it stays that way.
+        init?(_ end: LookEnd) {
+            switch end {
+            case .noPage: self = .noPage
+            case .manyPages: self = .manyPages
+            case .noWindow: self = .pageHost
+            default: return nil
+            }
+        }
 
         static func scope(_ count: Int, absent: Self = .missing) -> Self? {
             count == 1 ? nil : (count == 0 ? absent : .ambiguous)
@@ -642,6 +717,7 @@ final class PairingTests: XCTestCase {
         var last: Layout?
         var content = [XCUIElementSnapshot]()
         var roots = [XCUIElementSnapshot]()
+        var fault: String?
         var present = false
         var hittable = false
         var enabled = false
@@ -679,6 +755,7 @@ final class PairingTests: XCTestCase {
             end = nil
             content = []
             roots = []
+            fault = nil
             present = false
             enabled = false
             keyboard = false
@@ -704,7 +781,11 @@ final class PairingTests: XCTestCase {
             guard let board else { return .keyboard }
             guard let tab = only(.tabBar), let nav = only(.navigationBar) else { return .container }
             guard let host = tree.children.first(where: { $0.elementType == .window && holds($0, PairingTests.privatePage) })
-            else { return .windowIdentity }
+            else {
+                test?.blocker = nil
+                fault = test?.laneReport(tree.children, lane: nil)
+                return .windowIdentity
+            }
             let sample = Layout(app: host.frame, page: pages[0].frame, field: target, keys: board.frame,
                                 tab: tab.frame, nav: nav.frame, left: left)
             if target.finiteBounds && target.width > 0 && sample.containerMeasured { diagnostic = sample }
@@ -738,6 +819,7 @@ final class PairingTests: XCTestCase {
 
         func report(_ reason: SendFailure) {
             Self.emit(reason, swipes: swipes, flags: [present, hittable, enabled, keyboard], first: first, end: end)
+            if reason == .windowIdentity, let fault { NSLog("%@", "RWLANE:6:" + fault) }
             diagnostic?.report(2)
         }
     }
@@ -746,60 +828,131 @@ final class PairingTests: XCTestCase {
         node.elementType == .scrollView && node.identifier == "pm-page"
     }
 
+    // The guards that share reason 22. J24 gave that number alone, for a page that its first tree had accepted.
+    private enum LaneGuard: Int {
+        // No window around the page, another number of windows than one or two, a lane that reaches the keyboard, a page
+        // window of another size, what a window without the page holds, what a keyboard in the page's window holds.
+        case host = 1, windows, keyboard, page, board, beside
+        // A keyboard inside the page, a node without bounds, and a node across the lane as read or as turned.
+        case nested, bounds, raw, turned
+    }
+
+    // The first node that spoke against the last lane, or nothing if no node did.
+    private var blocker: (reason: LaneGuard, root: Int, walk: String?, frame: CGRect)?
+
+    // Numbers only: the guard, the windows, the app's direct children and which of them it was, the node as in RWNODE with
+    // rule 0 where no walk of a keyboard refused it, its bounds as read, and the lane.
+    @MainActor private func laneReport(_ roots: [XCUIElementSnapshot], lane: DragTrack?) -> String {
+        let (reason, root, walk, frame) = blocker ?? (.host, 0, nil, .null)
+        let windows = roots.filter { $0.elementType == .window }.count
+        let head = [reason.rawValue] + [windows, roots.count, root].map { min($0, 99) }
+        let path = lane.map { [$0.x, $0.top, $0.bottom].map { Int($0.rounded()) } } ?? [-4097, -4097, -4097]
+        let node = walk ?? walkReport(nil, nil, depth: 0, turned: false, counts: [0, 0, 0])
+        let bounds = (Self.reported(frame) + path).map { String($0) }.joined(separator: ",")
+        return (head.map { String($0) } + [node, bounds]).joined(separator: ":")
+    }
+
     // No pixels leave the app on a drag, so names do not matter here. What matters is what could take the touch:
     // the page's siblings, and any second window, which may hold only the docked keyboard.
     @MainActor private func dragOwnership(_ roots: [XCUIElementSnapshot], sample: Layout, lane: DragTrack,
                                           left: Bool) -> Bool {
         let area = KeyboardArea(app: sample.app, keys: sample.keys, left: left)
-        guard (1...2).contains(roots.filter({ $0.elementType == .window }).count),
-              lane.clearsKeyboard(sample.keys, in: sample.app) else { return false }
-        return roots.allSatisfy { root in
-            if holds(root, Self.privatePage) {
-                return root.frame.aligned.matches(sample.app) && laneClear(root, path: lane.path, in: area)
-            }
-            var ignored = CGRect.null
-            return root.elementType == .window ? keyboardOnly(root, in: area, named: false, refused: &ignored)
-                : laneClear(root, path: lane.path, in: area)
+        blocker = nil
+        func refuse(_ reason: LaneGuard, root: Int = 0, frame: CGRect = .null) -> Bool {
+            blocker = (reason, root, nil, frame)
+            return false
         }
+        guard (1...2).contains(roots.filter({ $0.elementType == .window }).count) else {
+            // The line describes the window that holds neither the page nor a keyboard, if there is one.
+            let other = roots.firstIndex { root in
+                root.elementType == .window && !holds(root) { Self.privatePage($0) || $0.elementType == .keyboard }
+            }
+            let node = other.map { roots[$0] }
+            let report = walkReport(nil, node, depth: 0, turned: false, counts: [0, 0, 0])
+            blocker = (.windows, other.map { $0 + 1 } ?? 0, report, node?.frame ?? .null)
+            return false
+        }
+        guard lane.clearsKeyboard(sample.keys, in: sample.app) else { return refuse(.keyboard, frame: sample.keys) }
+        for (index, root) in roots.enumerated() {
+            if root.elementType == .window && !holds(root, Self.privatePage) {
+                var refused = CGRect.null
+                guard keyboardOnly(root, in: area, named: false, refused: &refused) else {
+                    blocker = (.board, index + 1, walk, refused)
+                    return false
+                }
+                continue
+            }
+            guard !holds(root, Self.privatePage) || root.frame.aligned.matches(sample.app)
+            else { return refuse(.page, root: index + 1, frame: root.frame) }
+            guard laneClear(root, path: lane.path, in: area) else {
+                blocker?.root = index + 1
+                return false
+            }
+        }
+        return true
     }
 
     // `track` keeps the lane clear of the page's own controls. Around the page, only the containers that hold it,
     // the bars or the orientation mark may lie across the lane. J23 read the keyboard in the panel's space. Another node
     // could be as well, so in landscapeLeft the lane has to be clear of both readings of every node.
-    @MainActor private func laneClear(_ node: XCUIElementSnapshot, path: CGRect, in area: KeyboardArea) -> Bool {
-        if Self.privatePage(node) { return !holds(node) { $0.elementType == .keyboard } }
-        guard node.frame.finiteBounds else { return false }
+    @MainActor private func laneClear(_ node: XCUIElementSnapshot, path: CGRect, in area: KeyboardArea, depth: Int = 0) -> Bool {
+        @MainActor func refuse(_ reason: LaneGuard) -> Bool {
+            let walk = walkReport(nil, node, depth: depth, turned: reason == .turned, counts: [0, 0, 0])
+            blocker = (reason, 0, walk, node.frame)
+            return false
+        }
+        if Self.privatePage(node) { return !holds(node) { $0.elementType == .keyboard } || refuse(.nested) }
+        guard node.frame.finiteBounds else { return refuse(.bounds) }
         let container = [XCUIElement.ElementType.window, .other].contains(node.elementType) && holds(node) {
             Self.privatePage($0) || [.navigationBar, .tabBar].contains($0.elementType)
                 || $0.identifier == "fixture-traits-dark-large-compact"
         }
         if node.elementType == .keyboard || (!container && holds(node) { $0.elementType == .keyboard }) {
-            var ignored = CGRect.null
+            var refused = CGRect.null
             // A bare keyboard cannot show dock buttons that sit beside it. The path test covers those.
-            return keyboardOnly(node, in: area, named: false, whole: node.elementType != .keyboard, refused: &ignored)
+            let clear = keyboardOnly(node, in: area, named: false, whole: node.elementType != .keyboard, refused: &refused)
+            if !clear { blocker = (.beside, 0, walk, refused) }
+            return clear
         }
-        guard container || !node.frame.intersection(path).usable else { return false }
+        guard container || !node.frame.intersection(path).usable else { return refuse(.raw) }
         // A bar in its place is wider than the panel, so it was read in the app's space. If this screen explains all that
         // it holds, and inside it, then no part of it can be in the lane either. One stray part and every part is judged in
         // both spaces, because something else could be over the app there.
         if let host = TypedHost.screen("Test", marker: "fixture-traits-dark-large-compact"), let part = host.part(node),
            [TypedHost.Part.navigation, .tabs].contains(part), host.stray(part, node, app: area.app) == nil { return true }
-        guard container || !area.left || !node.frame.turnedLeft(in: area.app).intersection(path).usable else { return false }
-        return node.children.allSatisfy { laneClear($0, path: path, in: area) }
+        guard container || !area.left || !node.frame.turnedLeft(in: area.app).intersection(path).usable
+        else { return refuse(.turned) }
+        return node.children.allSatisfy { laneClear($0, path: path, in: area, depth: depth + 1) }
     }
 
     @MainActor private func track(in scroll: XCUIElement, frame: CGRect, visible: CGRect, window: CGRect,
                                   keys: CGRect?, editor: CGRect?, covered: RevealStep?, app: XCUIApplication,
-                                  probe: SendProbe?, target: CGRect?, left: Bool,
-                                  crowd: inout Int) -> Result<DragTrack, SendFailure> {
+                                  probe: SendProbe?, judged: PageSearch.Place?, named: Bool, target: XCUIElementSnapshot?,
+                                  left: Bool, crowd: inout Int) -> Result<DragTrack, SendFailure> {
         guard app.state == .runningForeground else { return .failure(.unsafeState) }
         guard frame.encloses(visible), window.encloses(visible) else { return .failure(.staleGeometry) }
         var nodes = probe?.content ?? []
         if probe == nil {
-            // One tree answers for every kind of overlay at one moment.
-            guard let screen = try? app.snapshot(), let shown = descendants(screen) else { return .failure(.noSnapshot) }
-            let overlays: [XCUIElement.ElementType] = [.alert, .sheet, .popover, .menu, .webView]
-            guard !shown.contains(where: { overlays.contains($0.elementType) }) else { return .failure(.unsafeState) }
+            // One tree answers for every kind of overlay at one moment. It also has to show the page that was judged, still
+            // the only one and in the same place of the same window, and the row as often as then.
+            @MainActor func shown() -> Result<XCUIElementSnapshot, SendFailure> {
+                guard let screen = try? app.snapshot(), let now = descendants(screen),
+                      let judged, let then = descendants(judged.app) else { return .failure(.noSnapshot) }
+                let overlays: [XCUIElement.ElementType] = [.alert, .sheet, .popover, .menu, .webView]
+                guard !now.contains(where: { overlays.contains($0.elementType) }) else { return .failure(.unsafeState) }
+                let place: PageSearch.Place
+                switch PageSearch(screen).page(named ? judged.page.identifier : nil) {
+                case .success(let found): place = found
+                case .failure(let end): return .failure(SendFailure(end) ?? .staleGeometry)
+                }
+                guard place.page.identifier == judged.page.identifier, place.page.frame.aligned.matches(frame),
+                      place.window.frame.aligned.matches(window) else { return .failure(.staleGeometry) }
+                guard target.map({ row in
+                    now.filter { alike($0, row) }.count == then.filter { alike($0, row) }.count
+                }) != false else { return .failure(.staleGeometry) }
+                return .success(place.page)
+            }
+            if case .failure(let reason) = shown() { return .failure(reason) }
             guard window.matches(app.frame.aligned) else { return .failure(.staleGeometry) }
             // A page that has left is refused here with a reason. A property read would end the case without one. The
             // drag is anchored to the app's corner, so only the app's own frame has to be confirmed live.
@@ -816,13 +969,19 @@ final class PairingTests: XCTestCase {
                 }
                 guard again else { return .failure(.keyboard) }
             }
-            // The tree that shows what could take the touch is the last read before the press.
-            guard let tree = try? scroll.snapshot(), let found = descendants(tree) else { return .failure(.noSnapshot) }
-            guard tree.elementType == .scrollView, tree.isEnabled, tree.frame.aligned.matches(frame)
-            else { return .failure(.staleGeometry) }
-            // The page may have scrolled by itself since the direction was chosen.
-            guard target.map({ row in found.contains { $0.frame.aligned.sameBounds(row) } }) != false
-            else { return .failure(.staleGeometry) }
+            // The tree that shows what could take the touch is the last read before the press. It is the whole app's again,
+            // because a tree of the page alone shows no window and no second row that came since.
+            let page: XCUIElementSnapshot
+            switch shown() {
+            case .success(let last): page = last
+            case .failure(let reason): return .failure(reason)
+            }
+            guard page.isEnabled, let found = descendants(page) else { return .failure(.staleGeometry) }
+            // The page may have scrolled by itself since the direction was chosen. A row that is there but not in this page
+            // cannot be brought into view by moving it.
+            guard target.map({ row in
+                found.contains { alike($0, row) && $0.frame.aligned.sameBounds(row.frame.aligned) }
+            }) != false else { return .failure(.staleGeometry) }
             nodes = found
         }
         var controls = [CGRect]()
@@ -843,8 +1002,10 @@ final class PairingTests: XCTestCase {
         guard let lane = DragTrack.make(scroll: frame, viewport: visible, window: window,
                                         editor: editor, controls: controls, covered: covered) else { return .failure(.noTrack) }
         if let probe {
-            guard let sample = probe.last, dragOwnership(probe.roots, sample: sample, lane: lane, left: probe.left)
-            else { return .failure(.windowIdentity) }
+            guard let sample = probe.last, dragOwnership(probe.roots, sample: sample, lane: lane, left: probe.left) else {
+                probe.fault = laneReport(probe.roots, lane: lane)
+                return .failure(.windowIdentity)
+            }
         }
         return .success(lane)
     }
@@ -856,6 +1017,12 @@ final class PairingTests: XCTestCase {
         var step = RevealStep.invalid
         var settled = false, hits = false, covered = false, reversed = false
         var viewport = CGRect.null, keys: CGRect?, target: CGRect?
+        // Every look since the last drag, by how far it came, and the scrolls in the last tree that could be read.
+        var ends = LookEnd.allCases.map { _ in 0 }, end = LookEnd.whole
+        var opening: Duration?, first: Duration?, longest = Duration.zero
+        var scrolls = [0, 0, 0, 0, 0]
+        // The last look that saw everything: when it ended, its step, and the edges of the viewport and the row.
+        var known = [0, 0, -4097, -4097, -4097, -4097]
 
         // What one look at the page decides. A look can end before it has seen all of it, and then the line has to say so
         // and not show an earlier look. The counts, the time and the turns go on.
@@ -865,15 +1032,55 @@ final class PairingTests: XCTestCase {
             (viewport, keys, target) = (.null, nil, nil)
         }
 
+        // A drag begins a new decision with a time of its own.
+        mutating func renew() {
+            (looks, waited, end) = (0, .zero, .whole)
+            ends = ends.map { _ in 0 }
+            (opening, first, longest) = (nil, nil, .zero)
+            known = [0, 0] + Self.edges(nil) + Self.edges(nil)
+            forget()
+        }
+
+        mutating func open(_ time: Duration) {
+            looks += 1
+            waited = time
+            opening = opening ?? time
+            forget()
+        }
+
+        mutating func close(_ end: LookEnd, _ time: Duration) {
+            let spent = time - waited
+            self.end = end
+            ends[end.rawValue] += 1
+            waited = time
+            first = first ?? spent
+            longest = max(longest, spent)
+            if end == .whole { known = [Self.number(time), step.rawValue] + Self.edges(viewport) + Self.edges(target) }
+        }
+
+        private static func edges(_ rect: CGRect?) -> [Int] {
+            guard let rect, rect.finiteBounds, abs(rect.minY) <= 4096, abs(rect.maxY) <= 4096 else { return [-4097, -4097] }
+            return [Int(rect.minY.rounded()), Int(rect.maxY.rounded())]
+        }
+
+        private static func number(_ time: Duration) -> Int {
+            let parts = time.components
+            return min(Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000), 99_999)
+        }
+
+        // The same event as `text` below: the last look's end, the time before the first look, what that one took and the
+        // longest took, all looks by their ends, the scrolls, and the last look that saw everything.
+        func history(_ index: Int, line: UInt) -> String {
+            let times = [opening ?? waited, first ?? .zero, longest].map(Self.number)
+            let parts: [[Int]] = [times, ends.map { min($0, 999) }, scrolls.map { min($0, 99) }, known]
+            let numbers = parts.map { $0.map { String($0) }.joined(separator: ",") }.joined(separator: ":")
+            return "RWLOOK:\(index):\(min(line, 9999)):\(swipes):\(again):\(end.rawValue):" + numbers
+        }
+
         func text(_ index: Int, line: UInt, reason: SendFailure) -> String {
-            func edges(_ rect: CGRect?) -> [Int] {
-                guard let rect, rect.finiteBounds, abs(rect.minY) <= 4096, abs(rect.maxY) <= 4096 else { return [-4097, -4097] }
-                return [Int(rect.minY.rounded()), Int(rect.maxY.rounded())]
-            }
-            let parts = waited.components
-            let time = Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+            let time = Self.number(waited)
             let flags = [target != nil, hits, settled, covered, reversed].map { $0 ? "1" : "0" }.joined()
-            let numbers = edges(viewport) + edges(target) + edges(keys) + [min(crowd, 999), min(looks, 999), min(time, 99_999)]
+            let numbers = [viewport, target, keys].flatMap(Self.edges) + [min(crowd, 999), min(looks, 999), time]
             return "RWROW:\(index):\(min(line, 9999)):\(reason.rawValue):\(swipes):\(again):\(step.rawValue):\(flags):"
                 + numbers.map { String($0) }.joined(separator: ",")
         }
@@ -894,15 +1101,18 @@ final class PairingTests: XCTestCase {
         @MainActor func fail(_ reason: SendFailure) -> Bool {
             if let probe { probe.report(reason) } else if let caseNumber {
                 NSLog("%@", trace.text(caseNumber, line: line, reason: reason))
+                if reason != .container { NSLog("%@", trace.history(caseNumber, line: line)) }
             }
             finish()
             failOnce("Unable to reveal the requested control", file: file, line: line)
             return false
         }
 
-        let scroll = scoped ?? app.scrollViews.firstMatch
+        var scroll = scoped ?? app.scrollViews.firstMatch
         probe?.test = self
         if probe == nil && !scroll.waitForExistence(timeout: 5) { return fail(.container) }
+        // The name of the page that the caller meant. Without one, the page is the only scroll of each tree.
+        var name: String?
         var previous: (CGRect, CGRect)?
         var lastDown: Bool?
         var reversed = false
@@ -913,14 +1123,20 @@ final class PairingTests: XCTestCase {
         // type, and it makes more reads for each look.
         let limit = probe == nil ? 6 : 4
         let patience: TimeInterval = probe == nil ? 10 : 2
+        // Each decision has one deadline, from the last drag to the next. The first look counts, and so do a second and a
+        // third try. After it nothing is looked at, accepted or dragged. J24 waited 20 s here, because the time began anew
+        // after the first look. Only a read that has already started can still end later.
+        var began = ContinuousClock.now
         while true {
+            let deadline = began.advanced(by: .seconds(patience))
             var frame = CGRect.zero
             var window = CGRect.zero
             var visible = CGRect.zero
             var cover: CGRect?
             var target: CGRect?
+            var row: XCUIElementSnapshot?
+            var place: PageSearch.Place?
             var hits = false
-            var known = false
             var step = RevealStep.invalid
             var refusal: SendFailure?
             var sendPoll = SendPoll()
@@ -928,12 +1144,13 @@ final class PairingTests: XCTestCase {
                 probe.swipes = swipes
                 probe.accepted = nil
             } else {
-                _ = element.waitForExistence(timeout: 1)
+                let rest = ContinuousClock.now.duration(to: deadline).components
+                _ = element.waitForExistence(timeout: min(1, Double(rest.seconds) + Double(rest.attoseconds) / 1e18))
             }
             var poll = RevealPoll(limit: .seconds(patience))
             let started = ContinuousClock.now
-            let deadline = probe == nil ? nil : started.advanced(by: .seconds(2))
-            (trace.swipes, trace.again, trace.looks, trace.reversed) = (swipes, again, 0, reversed)
+            (trace.swipes, trace.again, trace.reversed) = (swipes, again, reversed)
+            trace.waited = began.duration(to: started)
             let settled = until(timeout: patience, deadline: deadline) {
                 if let probe {
                     if let reason = probe.sample(app, element) {
@@ -947,65 +1164,94 @@ final class PairingTests: XCTestCase {
                     target = sample.field
                     hits = probe.hittable
                 } else {
-                    trace.looks += 1
-                    trace.waited = started.duration(to: ContinuousClock.now)
-                    trace.forget()
-                    @MainActor func restart() -> Bool {
+                    trace.open(began.duration(to: ContinuousClock.now))
+                    @MainActor func restart(_ end: LookEnd) -> Bool {
                         poll = RevealPoll(limit: .seconds(patience))
                         step = .invalid
+                        trace.close(end, began.duration(to: ContinuousClock.now))
                         return false
                     }
                     // Two samples have to fit in the wait after a drag, so one tree supplies every count and bar.
-                    guard let tree = try? app.snapshot(), let nodes = descendants(tree) else { return restart() }
-                    let scrolls = nodes.filter { $0.elementType == .scrollView }
-                    guard scoped == nil ? scrolls.count == 1 : scroll.exists,
-                          let host = tree.children.first(where: { holds($0) { $0.elementType == .scrollView } }) else {
-                        refusal = .container
-                        return true
+                    guard let tree = try? app.snapshot() else { return restart(.noTree) }
+                    guard let nodes = descendants(tree) else { return restart(.largeTree) }
+                    let search = PageSearch(tree)
+                    trace.scrolls = search.counts
+                    if name == nil, scoped != nil {
+                        name = (try? scroll.snapshot())?.identifier
+                        guard name != nil else { return restart(.pageUnread) }
                     }
-                    guard let page = self.seen(scroll, as: .scrollView) else { return restart() }
+                    // A page can leave and come back while the screen changes, or there can be two for a moment. That is
+                    // no sample, and the next look asks again.
+                    let found: PageSearch.Place
+                    switch search.page(name) {
+                    case .success(let only): found = only
+                    case .failure(let end): return restart(end)
+                    }
+                    if scoped == nil { scroll = PageSearch.element(found.page, in: app) }
+                    guard let page = self.seen(scroll, as: .scrollView) else { return restart(.pageUnread) }
+                    guard page.matches(found.page.frame.aligned) else { return restart(.pageMoved) }
+                    place = found
                     frame = page
-                    window = host.frame.aligned
+                    window = found.window.frame.aligned
                     let boards = nodes.filter { $0.elementType == .keyboard }
                     let tabs = nodes.filter { $0.elementType == .tabBar }
                     let headers = nodes.filter { $0.elementType == .navigationBar }
                     guard boards.count <= 1, tabs.count <= 1, headers.count <= 1 else {
+                        trace.close(.barsTwice, began.duration(to: ContinuousClock.now))
                         refusal = .ambiguous
                         return true
                     }
                     // An opening or closing keyboard shows up as a different count. Sample again until both agree.
-                    guard app.keyboards.count == boards.count else { return restart() }
+                    guard app.keyboards.count == boards.count else { return restart(.boardCount) }
                     cover = nil
                     if let board = boards.first?.frame.keyboard(in: window, left: left) {
                         // It may have closed since the count. The two frames may also differ, and an ordinary row
                         // only has to clear the higher edge.
-                        guard let later = self.seen(app.keyboards.element, as: .keyboard)?.keyboard(in: window, left: left),
-                              later.usable, board.usable else { return restart() }
+                        guard let later = self.seen(app.keyboards.element, as: .keyboard)?.keyboard(in: window, left: left)
+                        else { return restart(.boardUnread) }
+                        guard later.usable, board.usable else { return restart(.boardShape) }
                         let top = min(later.minY, board.minY)
                         cover = CGRect(x: later.minX, y: top, width: later.width, height: later.maxY - top)
                     }
                     visible = frame.visible(in: window, nav: headers.first?.frame.aligned,
                                             tab: tabs.first?.frame.aligned, keys: cover)
-                    target = nil
+                    row = nil
                     if visible.usable {
-                        target = (try? element.snapshot())?.frame.aligned
-                        // Several matches throw as well, and they are not a row that still has to appear.
-                        if target == nil && element.exists { return restart() }
+                        row = try? element.snapshot()
+                        // Several matches throw as well as one that cannot be read, and neither is a row that still has to
+                        // appear. The first match names it, and this look's tree shows how many there are. One alone, in the
+                        // place where the tree has it, is that row.
+                        if row == nil && element.exists {
+                            guard let one = try? element.firstMatch.snapshot() else { return restart(.rowUnread) }
+                            let same = nodes.filter { alike($0, one) }
+                            guard same.count < 2 else { return restart(.rowTwice) }
+                            guard same.first?.frame.aligned.sameBounds(one.frame.aligned) == true else { return restart(.rowUnread) }
+                            row = one
+                        }
+                        // A control beside the page, or in another window, is not the row of this page.
+                        if let row, nodes.contains(where: { alike($0, row) }), !holds(found.page, { alike($0, row) }) {
+                            return restart(.rowElsewhere)
+                        }
                     }
-                    known = target.map { row in nodes.contains { $0.frame.aligned.sameBounds(row) } } ?? false
-                    hits = target != nil && element.isHittable
+                    target = row?.frame.aligned
+                    // With a second match this read would end the case without a code. The next tree shows both.
+                    hits = target != nil && element.firstMatch.isHittable
                 }
                 step = RevealStep.next(frame: target, viewport: visible, hittable: hits, swipes: swipes, limit: limit,
                                        previous: previous, sending: probe != nil)
-                guard let probe, let sample = probe.last, let deadline else {
+                guard let probe, let sample = probe.last else {
                     let current = RevealPoll.Sample(scroll: frame, window: window, viewport: visible,
                                                     target: target, hittable: hits, step: step)
-                    let elapsed = started.duration(to: ContinuousClock.now)
+                    let elapsed = began.duration(to: ContinuousClock.now)
                     let done = poll.observe(current, afterDrag: swipes > 0, elapsed: elapsed)
-                    (trace.step, trace.hits, trace.waited) = (step, hits, elapsed)
+                    // A keyboard on its way reaches below the screen, and then no part of the page is known to be free.
+                    let shape: LookEnd = cover.map { window.encloses($0) } == false ? .boardShape : .noViewport
+                    (trace.step, trace.hits) = (step, hits)
                     (trace.viewport, trace.keys, trace.target) = (visible, cover, target)
+                    trace.close(visible.usable ? .whole : shape, elapsed)
                     // A row that rests and still cannot be hit after two seconds has something over it.
-                    return done || (poll.covered && elapsed >= .seconds(2))
+                    let rested = started.duration(to: ContinuousClock.now) >= .seconds(2)
+                    return done || (poll.covered && rested && elapsed <= .seconds(patience))
                 }
                 switch sendPoll.observe(sample, step: step, swipes: swipes, now: ContinuousClock.now, deadline: deadline) {
                 case .waiting: return false
@@ -1016,14 +1262,14 @@ final class PairingTests: XCTestCase {
                 }
             }
             if let refusal { return fail(refusal) }
-            if deadline != nil && !settled {
+            if !settled, probe != nil {
                 return fail(step == .waitForHit ? .notHittable : .unsettled)
             }
-            if let deadline, ContinuousClock.now >= deadline { return fail(.readDeadline) }
+            if ContinuousClock.now >= deadline, probe != nil { return fail(.readDeadline) }
             (trace.settled, trace.covered) = (settled, poll.covered)
             var covered: RevealStep?
             if !settled || (probe == nil && step == .waitForHit) {
-                guard step == .waitForHit, poll.covered else { return fail(.unsettled) }
+                guard step == .waitForHit, poll.covered else { return fail(SendFailure(trace.end) ?? .unsettled) }
                 // A fixed footer can cover an ordinary row within the scroll's
                 // nominal bounds. Move it inward only after the hit wait expires.
                 step = RevealStep.next(frame: target, viewport: visible, hittable: hits, swipes: swipes, limit: limit,
@@ -1038,7 +1284,7 @@ final class PairingTests: XCTestCase {
                 }
                 if step == .ready {
                     if let reason = probe.confirm(app, scroll) { return fail(reason) }
-                    if let deadline, ContinuousClock.now >= deadline { return fail(.readDeadline) }
+                    if ContinuousClock.now >= deadline { return fail(.readDeadline) }
                     probe.accepted = sample
                 }
             }
@@ -1070,12 +1316,14 @@ final class PairingTests: XCTestCase {
             }
             let lane: DragTrack
             switch track(in: scroll, frame: frame, visible: visible, window: window, keys: cover,
-                         editor: probe?.initial.field, covered: covered, app: app, probe: probe,
-                         target: known ? target : nil, left: left, crowd: &trace.crowd) {
+                         editor: probe?.initial.field, covered: covered, app: app, probe: probe, judged: place,
+                         named: scoped != nil, target: row, left: left, crowd: &trace.crowd) {
             case .success(let path): lane = path
             case .failure(let reason):
-                // Nothing has been touched yet. A page that changed under the decision is judged afresh, twice at most.
-                guard probe == nil, again < 2, [.staleGeometry, .keyboard, .noSnapshot].contains(reason)
+                // Nothing has been touched yet. A page that changed under the decision is judged afresh, twice at most and
+                // in the time that is left.
+                let passing: [SendFailure] = [.staleGeometry, .keyboard, .noSnapshot, .noPage, .manyPages, .pageHost]
+                guard probe == nil, again < 2, passing.contains(reason), ContinuousClock.now < deadline
                 else { return fail(reason) }
                 again += 1
                 continue
@@ -1091,10 +1339,12 @@ final class PairingTests: XCTestCase {
             }
             let startPoint = point(down ? lane.top : lane.bottom)
             let endPoint = point(down ? lane.bottom : lane.top)
-            if let deadline, ContinuousClock.now >= deadline { return fail(.readDeadline) }
+            if ContinuousClock.now >= deadline { return fail(.readDeadline) }
             previous = target.map { ($0, visible) }
             startPoint.press(forDuration: 0.05, thenDragTo: endPoint)
             swipes += 1
+            began = ContinuousClock.now
+            trace.renew()
         }
     }
 
@@ -1307,20 +1557,54 @@ final class PairingTests: XCTestCase {
     private enum WalkFailure: Int {
         case limit = 1, bounds = 2, part = 3, content = 4, attribute = 5, type = 6, leaf = 7, outside = 8, size = 9
         case docks = 10, keyboard = 11, nowhere = 12, strip = 13, spaces = 14, keys = 15, noDock = 16, parts = 17
+        case plane = 18
+    }
+
+    private static let kinds: [XCUIElement.ElementType] = [.window, .other, .keyboard, .key, .button, .staticText, .image,
+                                                          .scrollView]
+
+    @MainActor private static func kind(_ node: XCUIElementSnapshot) -> Int {
+        (kinds.firstIndex(of: node.elementType) ?? kinds.count) + 1
     }
 
     // Numbers only: the rule, the kind of node, its depth and children, what the walk had counted, and which attributes
     // hold anything at all. The last bit says that the node was read in the panel's space.
-    @MainActor private func walkReport(_ reason: WalkFailure, _ node: XCUIElementSnapshot?, depth: Int, turned: Bool,
+    @MainActor private func walkReport(_ reason: WalkFailure?, _ node: XCUIElementSnapshot?, depth: Int, turned: Bool,
                                        counts: [Int]) -> String {
-        let kinds: [XCUIElement.ElementType] = [.window, .other, .keyboard, .key, .button, .staticText, .image, .scrollView]
-        let kind = node.map { (kinds.firstIndex(of: $0.elementType) ?? kinds.count) + 1 } ?? 0
+        let kind = node.map { Self.kind($0) } ?? 0
         let filled = node.map { node in
             [node.label, node.title, node.identifier, node.placeholderValue ?? ""].map { !$0.isEmpty }
                 + [node.value != nil, node.value is String, !unvalued(node.value), turned]
         } ?? Array(repeating: false, count: 8)
-        let numbers = [reason.rawValue, kind] + ([depth, node?.children.count ?? 0] + counts).map { min($0, 999) }
+        let numbers = [reason?.rawValue ?? 0, kind] + ([depth, node?.children.count ?? 0] + counts).map { min($0, 999) }
         return numbers.map { String($0) }.joined(separator: ":") + ":" + filled.map { $0 ? "1" : "0" }.joined()
+    }
+
+    // A walk ends at the first node it refuses, and J24's ended before the first key. This gives all of a refused
+    // keyboard at once: how many nodes it holds, then for the first 64 in the tree's order the kind of each and the
+    // attribute that speaks against it. Each answer is that of `keyboardNode`, asked again without one attribute.
+    @MainActor private func census(_ board: XCUIElementSnapshot, in area: KeyboardArea) -> String? {
+        guard let nodes = descendants(board), !nodes.isEmpty else { return nil }
+        let raw = !board.frame.aligned.matches(area.keys) && board.frame.turnedLeft(in: area.app).matches(area.keys)
+        @MainActor func verdict(_ node: XCUIElementSnapshot) -> Int {
+            let bounds = raw ? node.frame.turnedLeft(in: area.app) : node.frame.aligned
+            let control = [XCUIElement.ElementType.key, .button].contains(node.elementType)
+            @MainActor func fits(names: Bool = true, value: Bool = true, placeholder: Bool = true, named: Bool = true) -> Bool {
+                keyboardNode(node.elementType, label: node.label, title: names ? node.title : "",
+                             placeholder: placeholder ? node.placeholderValue : nil, identifier: names ? node.identifier : "",
+                             value: value ? node.value : nil, leaf: node.children.isEmpty, inside: true,
+                             zeroFrame: node.frame == .zero, named: named)
+            }
+            if fits() { return control && !area.allowsKey(bounds) ? 1 : 0 }
+            if !fits(named: false) { return 2 }
+            if fits(names: false) { return 3 }
+            if fits(value: false) { return 4 }
+            if fits(names: false, value: false, placeholder: false) { return 5 }
+            guard control else { return 6 }
+            guard node.label.utf8.count <= 32, node.label.utf8.allSatisfy({ $0 < 128 }) else { return 7 }
+            return node.label.utf8.count > 1 ? 9 : 8
+        }
+        return "\(min(nodes.count, 999)):" + nodes.prefix(64).map { "\(Self.kind($0))\(verdict($0))" }.joined()
     }
 
     // AX emptiness cannot prove transparency. Apart from the empty spacer inside the keyboard, every node must lie
@@ -1332,6 +1616,9 @@ final class PairingTests: XCTestCase {
     // J23 gave the keyboard in the panel's space and the page in the app's. When the live keyboard proves that for this
     // tree, a node beside the keys may start the panel's space if it has a place only there, and what it holds stays in
     // it. The page, the bars and the mark never may. The keys share one space, which is the app's if they fit as given.
+    // J24 refused one container in both typed frames for its identifier alone: two levels below the keyboard, at the
+    // keyboard's own bounds, with 37 and 39 children and before any key. One such keyplane may have an identifier. What
+    // it is called is not known and not asked. It then holds every key, and only the globe and dictation may be beside it.
     @MainActor private func keyboardOnly(_ tree: XCUIElementSnapshot, in area: KeyboardArea, expectedKeys: Int? = nil,
                                          host: TypedHost? = nil, named: Bool = true, whole: Bool = true,
                                          refused: inout CGRect) -> Bool {
@@ -1339,6 +1626,8 @@ final class PairingTests: XCTestCase {
         var controls = 0
         var docks = 0
         var turnedDocks = 0
+        var base = 0
+        var plane = (used: false, closed: false)
         var parts = Set<TypedHost.Part>()
         var budget = host == nil ? 256 : 2048
         let deepest = host == nil ? 24 : 64
@@ -1373,9 +1662,11 @@ final class PairingTests: XCTestCase {
                     && !holds(node) { host?.part($0) != nil }
             }
             let bounds = turned ? node.frame.turnedLeft(in: area.app) : node.frame.aligned
+            let opens = named && inside && !plane.used && depth == base + 2 && node.elementType == .other
+                && !node.identifier.isEmpty && !children.isEmpty && bounds.matches(area.keys) && observedKeys == 0 && controls == docks
             @MainActor func allowed(named: Bool) -> Bool {
                 keyboardNode(node.elementType, label: node.label, title: node.title, placeholder: node.placeholderValue,
-                             identifier: node.identifier, value: node.value, leaf: children.isEmpty,
+                             identifier: opens ? "" : node.identifier, value: node.value, leaf: children.isEmpty,
                              inside: inside, root: depth == 0, zeroFrame: node.frame == .zero,
                              docked: area.allowsDock(bounds), named: named)
             }
@@ -1386,16 +1677,21 @@ final class PairingTests: XCTestCase {
             if node.elementType == .other && children.isEmpty { return true }
             guard parent.encloses(bounds) else { return refused(.outside) }
             if node.elementType == .key { observedKeys += 1 }
+            if opens { plane.used = true }
+            defer { if opens { plane.closed = true } }
             switch node.elementType {
             case .key, .button:
                 controls += 1
                 if !inside { docks += 1 }
                 if !inside && turned { turnedDocks += 1 }
                 guard docks <= 2 else { return refused(.docks) }
+                guard !inside || !plane.closed || keyboardNode(node.elementType, label: node.label, leaf: true, docked: true)
+                else { return refused(.plane) }
                 return !inside || area.allowsKey(bounds) || refused(.size)
             case .keyboard:
                 guard !found, bounds.matches(area.keys) else { return refused(.keyboard) }
                 found = true
+                base = depth
                 let fitting = children.allSatisfy { $0.frame == .zero || bounds.encloses($0.frame.aligned) }
                 return children.allSatisfy {
                     visit($0, within: bounds, inside: true, turned: turned && !fitting, depth: depth + 1)
@@ -1585,11 +1881,13 @@ final class PairingTests: XCTestCase {
             return XCTFail("Unknown synthetic frame", file: file, line: line)
         }
         var keyReport: [Int]?
+        var content: String?
         @MainActor func missing(_ stage: CaptureStage, _ reason: CaptureGuard) {
             if let keyReport {
                 let values = keyReport.map { String($0) }.joined(separator: ",")
                 NSLog("%@", "RWKEY:\(ordinal):\(stage.rawValue):\(reason.rawValue):" + values)
                 if let walk { NSLog("%@", "RWNODE:\(ordinal):\(stage.rawValue):" + walk) }
+                if let content { NSLog("%@", "RWBOARD:\(ordinal):\(stage.rawValue):" + content) }
             }
             // Only the final refusal travels over the UI diagnostic stream.
             NSLog("%@", "RWCAP:\(ordinal):\(stage.rawValue):\(reason.rawValue)")
@@ -1661,7 +1959,10 @@ final class PairingTests: XCTestCase {
                 let liveKeyCount = keyboard.keys.count
                 var refused = CGRect.null
                 guard liveKeyCount >= 26, keyboardOnly(tree, in: area, expectedKeys: liveKeyCount, whole: false, refused: &refused)
-                else { return keyFailure(.keyboardTree, live, tree.frame, refused) }
+                else {
+                    content = census(tree, in: area)
+                    return keyFailure(.keyboardTree, live, tree.frame, refused)
+                }
                 liveKeys = liveKeyCount
                 guard input == "Test" || input == "demo" else { return .value }
             }
@@ -1725,7 +2026,10 @@ final class PairingTests: XCTestCase {
                     }
                     guard count == liveKeys,
                           keyboardOnly(keyboard, in: area, expectedKeys: liveKeys, whole: false, refused: &refused)
-                    else { return keyFailure(.keyboardTree, live, keyboard.frame, refused) }
+                    else {
+                        content = census(keyboard, in: area)
+                        return keyFailure(.keyboardTree, live, keyboard.frame, refused)
+                    }
                 }
                 if marks.isEmpty {
                     guard input != nil, let keys, snapshotKeys.count == 1 else { return .keyboardWindow }

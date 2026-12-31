@@ -50,15 +50,15 @@ TARGETS = (HOSTED, UI)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f"
-PARENT_MANIFEST = "f9122fcae33c1c9920977ae7301ff92de0ed7859c6bcc3e13724433e75230fac"
+PARENT = "57dc6845ed3372a961973bf291a1b024f1d4ab37"
+PARENT_MANIFEST = "13b9fe2821f053e4cf31ce7171e67f263d0ed2746d74541b752aba10afe4b8d6"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "6a4b79d22945e8da913aa09615f85187f9620f10aa0d5fabafee7235170c6c40",
-    "core/ios/CI/apple.py": "5bfb2228db8afb9c24c0a85be09cf7d0a1f9a5abce8c086ab6671bb180384d25",
-    "core/ios/RoomworkUITests/PairingTests.swift": "cf943770dce80c2716e501ced86f81fd915e89463f987e65bbc25509c240fac8",
+    ".github/workflows/roomwork-ios.yml": "0dd4571dfb414d656021eb64d661229cef14ceb4f47da9c57f9a26e44797a76e",
+    "core/ios/CI/apple.py": "1736287005e73a74d10a5e52c940e926ff20e47a976580fe68e89c9a58e6ca77",
+    "core/ios/RoomworkUITests/PairingTests.swift": "a0227d8195c7d88449c755936d158e0eb151b7c814ce0be4ec731c0156a2c42c",
 }
-SLOT_SHA256 = "3d089ce15a536d038de50c28729ba6c9115c11251b4a827a03ddf277cb854da4"
+SLOT_SHA256 = "bec1cdcff1914f041bc4e7c1ef1376ec1756856ddc65c6ce6a665de0f23db33a"
 
 
 TEXT_SIGNALS = {
@@ -591,6 +591,8 @@ def run_xcode(work, name, command, deadline, expected=()):
                     evidence(UI, "stream", "", index=6, step=step, rects=rects)
             if markers.send is not None:
                 evidence(UI, "stream", "", index=6, send=markers.send)
+                if markers.send[0] == LANE_CODE and 6 in markers.lanes:
+                    evidence(UI, "stream", "", index=6, lane=markers.lanes[6])
             for ordinal, refusal in markers.captures.items():
                 evidence(UI, "stream", "", capture=[ordinal, *refusal])
                 detail = markers.keyboards.get(ordinal)
@@ -599,8 +601,15 @@ def run_xcode(work, name, command, deadline, expected=()):
                     node = markers.nodes.get(ordinal)
                     if node and node[0] == refusal[0] and refusal[1] in WALK_CODES:
                         evidence(UI, "stream", "", node=[ordinal, *node])
+                    board = markers.boards.get(ordinal)
+                    if board and board[0] == refusal[0] and refusal[1] == BOARD_CODE:
+                        evidence(UI, "stream", "", board=[ordinal, *board])
             for index, row in markers.reveals.items():
                 evidence(UI, "stream", "", index=index, reveal=row)
+                look = markers.looks.get(index)
+                # The same event: caller, drags, second tries and number of looks.
+                if look and [*look[:3], sum(look[LOOK_COUNTS])] == [row[0], *row[2:4], row[-2]]:
+                    evidence(UI, "stream", "", index=index, look=look)
             for index, timing in markers.timings.items():
                 evidence(UI, "stream", "", index=index, timing=timing)
         if markers and markers.records:
@@ -662,7 +671,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "24",
+        "GITHUB_RUN_NUMBER": "25",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -685,7 +694,13 @@ def reviewed_slot():
     sha = os.environ.get("GITHUB_SHA", "")
     return (
         bool(re.fullmatch("[a-f0-9]{40}", sha))
-        and sha not in (PARENT, "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a", "0" * 40)
+        and sha
+        not in (
+            PARENT,
+            "92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f",
+            "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a",
+            "0" * 40,
+        )
         and sha == os.environ.get("GITHUB_WORKFLOW_SHA")
         and all(os.environ.get(key) == value for key, value in expected.items())
     )
@@ -1368,9 +1383,19 @@ OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 45)})
 CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
 KEYBOARD_CODES = range(35, 43)
 WALK_CODES = (11, 15)
+BOARD_CODE = 11  # keyboard content, the only refusal that RWBOARD explains
+LANE_CODE = 22  # window identity, the only refusal that RWLANE explains
+LOOK_COUNTS = slice(7, 23)  # one count for each way in which a look can end
 
 
 COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
+COUNT = r"(?:0|[1-9][0-9]{0,2})"
+MILLISECONDS = r"(?:0|[1-9][0-9]{0,4})"
+
+
+def paired(*pairs):
+    # Each pair of edges is whole and in order, or absent as a whole.
+    return all(low == high == -4097 or -4096 <= low <= high <= 4096 for low, high in pairs)
 
 
 def send_failure(line):
@@ -1379,36 +1404,93 @@ def send_failure(line):
         return None
     reason, swipes, flags, bounds = line.partition("RWSEND:6:")[2].split(":")
     values = list(map(int, bounds.split(",")))
-    for low, high in (values[:2], values[2:]):
-        if not (low == high == -4097 or -4096 <= low <= high <= 4096):
-            return None
+    if not paired(values[:2], values[2:]):
+        return None
     return [int(reason), int(swipes), *map(int, flags), *values]
 
 
 def keyboard_node(line):
     # Which rule of the keyboard walk refused which kind of node. Counts and attribute bits only, never a value.
-    count = r"(?:0|[1-9][0-9]{0,2})"
-    if not re.fullmatch(rf"RWNODE:[79]:[23]:(?:[1-9]|1[0-7]):[0-9](?::{count}){{5}}:[01]{{8}}", line):
+    if not re.fullmatch(rf"RWNODE:[79]:[23]:(?:[1-9]|1[0-8]):[0-9](?::{COUNT}){{5}}:[01]{{8}}", line):
         return None
     *numbers, bits = line.split(":")[1:]
     return [*map(int, numbers), *map(int, bits)]
 
 
+def keyboard_census(line):
+    # Every node of a refused keyboard, up to 64 in tree order: a digit for its kind and one for what speaks against it.
+    # Only a key or a button can have a wrong place or a wrong name, and only a container can hold text it may not.
+    if not re.fullmatch(r"RWBOARD:[79]:[23]:[1-9][0-9]{0,2}:(?:[45][0-57-9]|[1-36-9][02-6]){1,64}", line):
+        return None
+    ordinal, stage, total, nodes = line.split(":")[1:]
+    return [int(ordinal), int(stage), int(total), nodes] if len(nodes) == 2 * min(int(total), 64) else None
+
+
+def lane_refusal(line):
+    # Which guard refused a Send drag as window identity, and what it saw: windows, roots and the root at fault, a node
+    # as in RWNODE with rule 0 where no walk of a keyboard refused it, its bounds as read, and the lane.
+    small = r"(?:0|[1-9][0-9]?)"
+    if not re.fullmatch(
+        rf"RWLANE:6:(?:[1-9]|10)(?::{small}){{3}}:(?:0|[1-9]|1[0-8]):[0-9](?::{COUNT}){{5}}:[01]{{8}}:"
+        rf"{COORDINATE}(?:,{COORDINATE}){{6}}",
+        line,
+    ):
+        return None
+    *numbers, bits, tail = line.split(":")[2:]
+    guard, windows, roots, root, rule = map(int, numbers[:5])
+    x, y, width, height, at, top, bottom = values = list(map(int, tail.split(",")))
+    absent = {-4097}
+    if not (
+        max(windows, root) <= roots
+        and (guard == 2) == (windows not in (1, 2) and guard != 1)
+        # Two guards look at no single root, and one may not find it. Two walk a keyboard, and only those have a rule.
+        and (guard == 2 or (root > 0) == (guard > 3))
+        and (rule > 0) == (guard in (5, 6))
+        and (set(values[:4]) == absent or -4096 <= min(x, y) and min(width, height) >= 0 and max(values[:4]) <= 4096)
+        and (set(values[4:]) == absent if guard == 1 else 0 <= at <= 4096 and 0 <= top < bottom <= 4096)
+    ):
+        return None
+    return [*map(int, numbers), *map(int, bits), *values]
+
+
 def reveal_failure(line):
     # The last state of an ordinary reveal. Three vertical pairs, each whole or absent, then the page's crowd and time.
-    count = r"(?:0|[1-9][0-9]{0,2})"
     if not re.fullmatch(
-        r"RWROW:[1-9]:[1-9][0-9]{0,3}:(?:[1-9]|1[0-9]|2[0-3]):[0-6]:[0-2]:(?:[1-9]|1[01]):[01]{5}:"
-        rf"(?:{COORDINATE},){{6}}{count},{count},(?:0|[1-9][0-9]{{0,4}})",
+        r"RWROW:[1-9]:[1-9][0-9]{0,3}:(?:[1-9]|1[0-9]|2[0-6]):[0-6]:[0-2]:(?:[1-9]|1[01]):[01]{5}:"
+        rf"(?:{COORDINATE},){{6}}{COUNT},{COUNT},{MILLISECONDS}",
         line,
     ):
         return None
     *numbers, bits, tail = line.split(":")[1:]
     values = list(map(int, tail.split(",")))
-    for low, high in (values[:2], values[2:4], values[4:6]):
-        if not (low == high == -4097 or -4096 <= low <= high <= 4096):
-            return None
+    if not paired(values[:2], values[2:4], values[4:6]):
+        return None
     return [*map(int, numbers), *map(int, bits), *values]
+
+
+def reveal_history(line):
+    # Every look of the same reveal since its last drag: how the last one ended, the milliseconds before the first look,
+    # of the first look and of the longest, sixteen counts by end, five counts of scrolls, and the last whole look.
+    if not re.fullmatch(
+        r"RWLOOK:[1-9]:[1-9][0-9]{0,3}:[0-6]:[0-2]:(?:[0-9]|1[0-5]):"
+        rf"{MILLISECONDS}(?:,{MILLISECONDS}){{2}}:{COUNT}(?:,{COUNT}){{15}}:{COUNT}(?:,{COUNT}){{4}}:"
+        rf"{MILLISECONDS},(?:[0-9]|1[01])(?:,{COORDINATE}){{4}}",
+        line,
+    ):
+        return None
+    *numbers, times, ends, scrolls, known = [list(map(int, part.split(","))) for part in line.split(":")[1:]]
+    last = numbers[4][0]
+    if not (
+        times[1] <= times[2]
+        and (ends[last] > 0 or last == 0 and not any(ends) and times[2] == 0)
+        and max(scrolls) <= 99
+        # A whole look has a step, and without one there is nothing to show.
+        and (known[1] > 0) == (ends[0] > 0)
+        and (known[1] > 0 or known == [0, 0, *[-4097] * 4])
+        and paired(known[2:4], known[4:])
+    ):
+        return None
+    return [*(n[0] for n in numbers), *times, *ends, *scrolls, *known]
 
 
 class MarkerStream:
@@ -1423,7 +1505,10 @@ class MarkerStream:
         self.seen = set()
         self.keyboards = {}
         self.nodes = {}
+        self.boards = {}
+        self.lanes = {}
         self.reveals = {}
+        self.looks = {}
         self.timings = {}
         self.counts = Counter()
         self.pending = b""
@@ -1451,10 +1536,10 @@ class MarkerStream:
             line = raw.decode(errors="replace").removesuffix("\r")
             if self.target == UI:
                 prefix = PREFIX.match(line)
-                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|NODE|ROW|TIME):[0-9]", prefix[0]):
+                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|NODE|BOARD|LANE|ROW|LOOK|TIME):[0-9]", prefix[0]):
                     continue
                 line = line[prefix.end() :]
-                if line.startswith(("RWKEY:", "RWNODE:", "RWROW:", "RWTIME:")) and not NUMERIC_PREFIX.fullmatch(
+                if re.match(r"RW(?:KEY|NODE|BOARD|LANE|ROW|LOOK|TIME):", line) and not NUMERIC_PREFIX.fullmatch(
                     prefix[0]
                 ):
                     continue
@@ -1480,9 +1565,21 @@ class MarkerStream:
                 if data := keyboard_node(line):
                     self.record("node", self.nodes, data[0], data[1:], 2)
                 continue
+            if self.target == UI and line.startswith("RWBOARD:"):
+                if data := keyboard_census(line):
+                    self.record("board", self.boards, data[0], data[1:], 2)
+                continue
+            if self.target == UI and line.startswith("RWLANE:"):
+                if data := lane_refusal(line):
+                    self.record("lane", self.lanes, 6, data, 1)
+                continue
             if self.target == UI and line.startswith("RWROW:"):
                 if data := reveal_failure(line):
                     self.record("reveal", self.reveals, data[0], data[1:], 9)
+                continue
+            if self.target == UI and line.startswith("RWLOOK:"):
+                if data := reveal_history(line):
+                    self.record("look", self.looks, data[0], data[1:], 9)
                 continue
             if self.target == UI and line.startswith("RWTIME:"):
                 if re.fullmatch(r"RWTIME:[1-9](?::(?:0|[1-9][0-9]{0,6})){3}", line):
@@ -2594,20 +2691,66 @@ def scoped_attachments(summary, issues):
     return activities, scoped
 
 
-def unrelated_attachment(name):
+def unrelated_refusal(name):
     # A label never becomes a path. Reserve whole frame tokens in either
     # order, plus compact spellings and one-character truncations at a join.
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,255}", name) or name.endswith((" ", ".")) or ".." in name:
-        return False
+    # The answer is the first rule that the name breaks, or None. It is all that a report may say about the name.
+    if not name:
+        return "empty"
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in name):
+        return "control"
+    if not name.isascii():
+        return "non-ascii"
+    if not re.fullmatch(r"[A-Za-z0-9 ._()-]+", name):
+        return "punctuation"
+    if len(name) > 256:
+        return "length"
+    if not name[0].isalnum() or name.endswith((" ", ".")):
+        return "edge"
+    if ".." in name:
+        return "dots"
     parts = re.findall("[a-z0-9]+", name.lower())
     compact = "".join(parts)
+    found = set()
     for key in SCREENS:
         stem, variant = key.split("-")
-        if stem in parts or variant in parts or stem + variant in compact or variant + stem in compact:
-            return False
+        if stem in parts or variant in parts:
+            found.add("token")
+        if stem + variant in compact or variant + stem in compact:
+            found.add("compact")
         if abs(len(compact) - len(stem + variant)) <= 1 and (compact.startswith(stem) or compact.endswith(variant)):
-            return False
-    return True
+            found.add("near")
+    return next((rule for rule in ("token", "compact", "near") if rule in found), None)
+
+
+TYPE_WORDS = {
+    "image": {"public.image", "public.png", "public.jpeg", "public.heic", "public.heif", "public.tiff"},
+    "text": {"public.text", "public.plain-text", "public.utf8-plain-text", "public.json", "public.log", "public.xml"},
+    "movie": {"public.movie", "public.mpeg-4", "com.apple.quicktime-movie"},
+    "data": {"public.data", "public.item", "public.content", "public.archive", "public.zip-archive"},
+}
+
+
+def attachment_type(value):
+    # A closed word for a uniform type identifier, never the identifier. "malformed" is a refusal of its own.
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", value):
+        return "malformed"
+    for word, names in TYPE_WORDS.items():
+        if value in names:
+            return word
+    return "apple" if value.startswith("com.apple.") else "other"
+
+
+GROUPS = 16  # refused groups that a report names
+
+
+def unrelated_report(rejected):
+    rows = [
+        f"Synthetic unrelated rule={rule} type={sort} owner={owner} count={min(count, 999)}"
+        for (rule, sort, owner), count in sorted(rejected.items())
+    ]
+    more = min(len(rows) - GROUPS, 999)
+    return rows[:GROUPS] + ([f"Synthetic unrelated omitted={more}"] if more > 0 else [])
 
 
 def frame_selection(owners, get, plan_id, references=()):
@@ -2616,6 +2759,8 @@ def frame_selection(owners, get, plan_id, references=()):
     names = Counter()
     payloads = Counter()
     unrelated = Counter()
+    rejected = Counter()
+    methods = sorted(x.partition("/")[2] for x in required_tests()[UI])
     candidates = []
     issues = set()
     refused = {}
@@ -2659,14 +2804,18 @@ def frame_selection(owners, get, plan_id, references=()):
                     refused[name] = "frame-attachments"
             elif name in SCREENS:
                 candidates.append((name, payload, owner if id(node) in scoped else None, node))
-            elif not unrelated_attachment(name):
-                issues.add("frame-name")
             else:
-                uti = node.get("uniformTypeIdentifier")
-                value = uti.get("_value") if isinstance(uti, dict) else None
-                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", value):
+                # A bad name does not hide a bad type. Neither one can prove that its payload is an unrelated one.
+                rule = unrelated_refusal(name)
+                sort = attachment_type(node["uniformTypeIdentifier"].get("_value"))
+                proven = owner if id(node) in scoped else None
+                if rule:
+                    issues.add("frame-name")
+                if sort == "malformed":
                     issues.add("frame-attachments")
-                elif owner and id(node) in scoped:
+                if rule or sort == "malformed":
+                    rejected[rule or "none", sort, methods.index(proven) + 1 if proven in methods else 0] += 1
+                elif proven:
                     unrelated[payload] += 1
     # The store may keep equal system attachments once. That is harmless only when every claim to the payload is a
     # proven unrelated attachment. One named, malformed or unscoped claim, or any other use of the id, is a conflict.
@@ -2685,7 +2834,7 @@ def frame_selection(owners, get, plan_id, references=()):
             chosen.update(frame_ids([item], owner))
         except (KeyError, TypeError, ResultError) as error:
             refused[name] = frame_reason(error, "frame-type")
-    return chosen, issues, refused
+    return chosen, issues, refused, rejected
 
 
 def frame_ids(items, method):
@@ -2836,7 +2985,7 @@ def screens(work):
         owners, issues = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found}, references)
         check(plan_id not in owners, "frame-plan")
         phase = "frame-summary"
-        chosen, invalid, refused = frame_selection(owners, get, plan_id, references)
+        chosen, invalid, refused, rejected = frame_selection(owners, get, plan_id, references)
         issues.update(invalid)
     except (*errors, IndexError, RecursionError, OverflowError) as error:
         reason = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
@@ -2846,6 +2995,8 @@ def screens(work):
         raise ResultError("frame-provenance") from None
     for issue in sorted(issues):
         print(f"Synthetic selector reason={issue}", flush=True)
+    for row in unrelated_report(rejected):
+        print(row, flush=True)
     remaining = 20 * 1024 * 1024
     images = {}
     attempted = set()

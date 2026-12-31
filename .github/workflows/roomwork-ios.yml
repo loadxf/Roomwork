@@ -21,8 +21,8 @@ jobs:
       github.workflow_ref == 'loadxf/Roomwork/.github/workflows/roomwork-ios.yml@refs/heads/ios/core-test' &&
       github.workflow_sha == github.sha &&
       github.event_name == 'push' && github.ref == 'refs/heads/ios/core-test' &&
-      github.run_number == '24' && github.run_attempt == '1' &&
-      github.event.before == '92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f' &&
+      github.run_number == '25' && github.run_attempt == '1' &&
+      github.event.before == '57dc6845ed3372a961973bf291a1b024f1d4ab37' &&
       github.event.repository.visibility == 'public' &&
       toJSON(github.event.repository.private) == 'false' && toJSON(github.event.repository.fork) == 'false' &&
       toJSON(github.event.forced) == 'false' && toJSON(github.event.created) == 'false' &&
