@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import zlib
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -47,21 +48,21 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "c42f9f52835cbb5841d30dd323b20187917ad50b"
-PARENT_MANIFEST = "edc4305e6762103123823ddcb7e75872ac4b0c765e8e8d21bf08a6df901600c8"
+PARENT = "1d5d511b7b3dddf6eb98cfe19af611d40e8fb0a5"
+PARENT_MANIFEST = "0c4677bd76cc3484be8cacdf65b6133a0e7492f232a296aeff9bed5afb8669ce"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "c0568ad653f028ab69cb96b9966f04bfada04188ca4da50e2bf8909bf6a0d8a4",
-    "core/ios/CI/apple.py": "c2587759b0fb3c1babc8b58ccf9dbb749b42eea2de470c4dc921a31138f48d98",
-    "core/ios/Roomwork/Design.swift": "681d69aa4e984204248e8ca96c9b51a7592889d3e564b14283da8c943b6fe64c",
-    "core/ios/Roomwork/Handoff.swift": "ef80bf65a87d637d22c73c9404ef10a54e05de1b5c35f9ff8d71eb009a812e19",
-    "core/ios/Roomwork/Rooms.swift": "c47c6fe9ea77acb3cb06703da9e58c56e3131ee410daa20d907133ffba5f13e4",
-    "core/ios/Roomwork/RoomworkApp.swift": "debe511da9379b4ce39ed84e71d90b8303cf1bee4a9b4f35fb2a7ff3efc84dcf",
-    "core/ios/Roomwork/Work.swift": "a93ddce1b81b124b5b54860fc9a681824b3ddebfd3dc0732104923a05c1ea171",
-    "core/ios/RoomworkTests/RecoveryTests.swift": "80f2528744ec0e2788a087da53c7f30da61ebf33c8a481a420c5ee4cfd249949",
-    "core/ios/RoomworkUITests/PairingTests.swift": "2fdd4870fc7ae5b0ded3e0cad713c40fbf65414d242926fe022ae0292112be4c",
+    ".github/workflows/roomwork-ios.yml": "038fce74335dddeb0a4337196d2c51a2f7356f6aaf2b7cba6462bca815a002ef",
+    "core/ios/CI/apple.py": "d54acce0710144ec48bbb1b65d12857bf485dd3023b4e862fdca83893e243f3d",
+    "core/ios/Roomwork/Design.swift": "b05d2e3866dbedc4ababe294ba79194a0e9c223702a908c485cf2c9f630e5a6a",
+    "core/ios/Roomwork/Handoff.swift": "787b00e1b2fea411aea938c1e3e07487a921be62988cf08910e52b711e0bcb43",
+    "core/ios/Roomwork/ProposalView.swift": "adf5bda19093a03d82f3034474821bbed1620e80e5054532563223258ae1bb97",
+    "core/ios/Roomwork/RoomworkApp.swift": "c9f2859d40c4cb2c895b13a52f157c2e56fe50fa8cf552f530dd37789e85d9dc",
+    "core/ios/Roomwork/Work.swift": "2cd3635238917bfe6ac5b95217daaeb7e39c05cf3d018a353c5dba02dfdac03e",
+    "core/ios/RoomworkTests/RecoveryTests.swift": "cc07060e152ee0bbf674f8f4257b57ec00d7af5585507f73690f328ce80bdae6",
+    "core/ios/RoomworkUITests/PairingTests.swift": "14450eb8b4323ff3e2f427ea539046aefc60c7260223bd70939418795438fb94",
 }
-SLOT_SHA256 = "eaa3011c15a8157ab73fae6425f505c6effd18b553e46806ee7cb06a9b05e423"
+SLOT_SHA256 = "fe523c7f25478f5b288aca2f4e6a097a4ada583bcc2f4f092df85b3bd167f958"
 
 
 TEXT_SIGNALS = {
@@ -132,7 +133,7 @@ FAILURE_REASONS = {
     "Invalid execution directory": "workdir",
     "Simulator shutdown failed. Termination unconfirmed.": "shutdown",
     "Invalid simulator selection": "selection",
-    "Outside the reviewed private push, runner or attempt": "slot",
+    "Outside the reviewed public push, runner or attempt": "slot",
 }
 OPERATIONS = {
     "boot",
@@ -639,11 +640,20 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "19",
+        "GITHUB_RUN_NUMBER": "20",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
-        "ROOMWORK_PRIVATE": "true",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_ACTOR": "loadxf",
+        "GITHUB_TRIGGERING_ACTOR": "loadxf",
+        "GITHUB_WORKFLOW": "Roomwork iOS",
+        "ROOMWORK_VISIBILITY": "public",
+        "ROOMWORK_PRIVATE": "false",
+        "ROOMWORK_FORK": "false",
+        "ROOMWORK_FORCED": "false",
+        "ROOMWORK_CREATED": "false",
+        "ROOMWORK_DELETED": "false",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_JOB": "ios",
         "GITHUB_WORKFLOW_REF": "loadxf/Roomwork/.github/workflows/roomwork-ios.yml@refs/heads/ios/core-test",
@@ -1003,7 +1013,7 @@ def children(node):
     return rows
 
 
-def tree_passed(tree, phone, target, expected):
+def tree_evidence(tree, phone, target, expected):
     # Missing evidence cannot pass, but must not hide a contradictory identity elsewhere.
     empty = False
     if "devices" in tree:
@@ -1093,6 +1103,13 @@ def tree_passed(tree, phone, target, expected):
             bad.append(expected.index(key) + 1)
         if test_children(node):
             unsupported += 1
+    return found, bad, failures, hints, unsupported, bundles, empty, parents_passed
+
+
+def tree_passed(tree, phone, target, expected):
+    found, bad, failures, hints, unsupported, bundles, empty, parents_passed = tree_evidence(
+        tree, phone, target, expected
+    )
     print(f"Cases identified={len(found)} nonpass={len(bad)} first_nonpass={min(bad, default=0)}", flush=True)
     if failures:
         print(f"Failure messages={failures} hints=" + (",".join(sorted(hints)) or "none"), flush=True)
@@ -2067,15 +2084,185 @@ SCREENS = {
 }
 
 
-def objects(doc, kind):
-    if isinstance(doc, list):
-        for child in doc:
-            yield from objects(child, kind)
-    elif isinstance(doc, dict):
-        if doc.get("_type", {}).get("_name") == kind:
-            yield doc
-        for child in doc.values():
-            yield from objects(child, kind)
+FRAME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~+=/-]{1,255}")
+
+
+def objects(doc):
+    pending = [(doc, 0)]
+    count = 0
+    while pending:
+        node, depth = pending.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        children = node.values() if isinstance(node, dict) else node
+        count += len(children)
+        check(depth <= 64 and count <= 100_000, "frame-size")
+        pending.extend((child, depth + 1) for child in children)
+        if isinstance(node, dict):
+            yield node
+
+
+def kind(node):
+    return node.get("_type", {}).get("_name")
+
+
+def single(node, field, expected):
+    rows = node[field]["_values"]
+    check(type(rows) is list and len(rows) == 1 and kind(rows[0]) == expected, "frame-scope")
+    return rows[0]
+
+
+def frame_action(root, phone):
+    check(kind(root) == "ActionsInvocationRecord", "frame-invocation")
+    action = single(root, "actions", "ActionRecord")
+    result = action["actionResult"]
+    destination = action["runDestination"]
+    device = destination["targetDeviceRecord"]
+    check(
+        action["schemeCommandName"]["_value"] == "Test"
+        and kind(result) == "ActionResult"
+        and kind(destination) == "ActionRunDestinationRecord"
+        and kind(device) == "ActionDeviceRecord"
+        and device["identifier"]["_value"] == phone,
+        "frame-action",
+    )
+    for node in objects(root):
+        if kind(node) == "ActionRecord" or "runDestination" in node:
+            check(node is action, "frame-action")
+        if kind(node) == "ActionRunDestinationRecord" or "targetDeviceRecord" in node:
+            check(node is destination, "frame-destination")
+        if "testsRef" in node:
+            check(node is result, "frame-plan")
+    ref = result["testsRef"]["id"]["_value"]
+    check(FRAME_ID.fullmatch(ref), "frame-plan")
+    return ref
+
+
+def frame_method(node):
+    field = node.get("identifier")
+    value = field.get("_value") if isinstance(field, dict) else None
+    if not isinstance(value, str):
+        return None, False
+    # A malformed bare method still competes with the correctly qualified claim.
+    method = value.rsplit("/", 1)[-1].removesuffix("()")
+    valid = value in ("PairingTests/" + method, "PairingTests/" + method + "()")
+    if "name" in node:
+        label = node["name"]
+        valid &= isinstance(label, dict) and label.get("_value") in (method, method + "()")
+    return method, valid
+
+
+def frame_ref(node, field):
+    ref = node.get(field)
+    key = ref.get("id") if isinstance(ref, dict) else None
+    value = key.get("_value") if isinstance(key, dict) else None
+    return value if isinstance(value, str) and FRAME_ID.fullmatch(value) else None
+
+
+def frame_claims(plan, identified):
+    check(kind(plan) == "ActionTestPlanRunSummaries", "frame-plan")
+    run = single(plan, "summaries", "ActionTestPlanRunSummary")
+    target = single(run, "testableSummaries", "ActionTestableSummary")
+    check(target["targetName"]["_value"] == UI, "frame-target")
+    if "name" in target:
+        check(target["name"]["_value"] in (UI, UI + ".xctest"), "frame-target")
+    # Only metadata reached through this testable's suite edges can own a summary.
+    nodes = list(objects(plan))
+    scoped = set()
+    pending = [target["tests"]["_values"]]
+    while pending:
+        rows = pending.pop()
+        check(type(rows) is list and len(rows) <= 128, "frame-suite")
+        for row in rows:
+            if kind(row) == "ActionTestSummaryGroup":
+                pending.append(row["subtests"]["_values"])
+            else:
+                check(kind(row) == "ActionTestMetadata", "frame-case")
+                scoped.add(id(row))
+    counts = Counter()
+    claims = defaultdict(list)
+    incomplete = False
+    for node in nodes:
+        if kind(node) == "ActionTestPlanRunSummary" or "testableSummaries" in node:
+            check(node is run, "frame-run")
+        if kind(node) == "ActionTestableSummary" or "targetName" in node:
+            check(node is target, "frame-target")
+        check("payloadRef" not in node, "frame-plan")
+        if kind(node) != "ActionTestMetadata" and "summaryRef" not in node:
+            continue
+        check(id(node) in scoped and len(scoped) <= 18, "frame-orphan")
+        method, valid = frame_method(node)
+        counts[method] += 1
+        ref = frame_ref(node, "summaryRef")
+        if ref:
+            claims[ref].append(method if valid else None)
+        if not valid or not ref or method not in identified or counts[method] != 1:
+            incomplete = True
+    check(len(claims) <= 9, "frame-count")
+    owners = {}
+    for ref, methods in claims.items():
+        method = methods[0]
+        unique = len(methods) == 1 and counts[method] == 1 and method in identified
+        owners[ref] = method if unique else None
+        incomplete |= not unique
+    return owners, incomplete
+
+
+def activity_attachments(summary):
+    pending = [summary.get("activitySummaries", {}).get("_values", [])]
+    while pending:
+        rows = pending.pop()
+        check(type(rows) is list, "frame-activities")
+        for row in rows:
+            if kind(row) == "ActionTestActivitySummary":
+                pending.append(row.get("subactivities", {}).get("_values", []))
+                items = row.get("attachments", {}).get("_values", [])
+                check(type(items) is list, "frame-attachments")
+                yield from items
+
+
+def frame_selection(owners, get, plan_id):
+    # Inspect each distinct summary once, even for nonvisual and refused owners.
+    # If a referenced summary cannot be read, exclusivity cannot be proved.
+    names = Counter()
+    payloads = Counter()
+    candidates = []
+    incomplete = False
+    for ref, owner in owners.items():
+        summary = get("--id", ref)
+        check(kind(summary) == "ActionTestSummary", "frame-summary")
+        if owner is None or frame_method(summary) != (owner, True):
+            incomplete = True
+            owner = None
+        nodes = list(objects(summary))
+        scoped = {id(item) for item in activity_attachments(summary)}
+        for node in nodes:
+            check(node is summary or kind(node) != "ActionTestSummary", "frame-summary")
+            if "payloadRef" not in node and kind(node) != "ActionTestAttachment":
+                continue
+            payload = frame_ref(node, "payloadRef")
+            if payload:
+                payloads[payload] += 1
+            field = node.get("name")
+            name = field.get("_value") if isinstance(field, dict) else None
+            if isinstance(name, str) and name in SCREENS:
+                names[name] += 1
+            if not payload or kind(node) != "ActionTestAttachment" or not isinstance(name, str):
+                incomplete = True
+            elif name in SCREENS:
+                candidates.append((name, payload, owner if id(node) in scoped else None, node))
+            elif name != "Automatic" and not name.startswith("Screenshot"):
+                incomplete = True
+    chosen = {}
+    for name, payload, owner, item in candidates:
+        if names[name] != 1 or payloads[payload] != 1 or payload in owners or payload == plan_id:
+            incomplete = True
+            continue
+        try:
+            chosen.update(frame_ids([item], owner))
+        except (KeyError, TypeError, ResultError):
+            incomplete = True
+    return chosen, incomplete
 
 
 def frame_ids(items, method):
@@ -2088,13 +2275,19 @@ def frame_ids(items, method):
         check(SCREENS[name] == method and name not in selected, "frame-name")
         check(item["uniformTypeIdentifier"]["_value"] == "public.png", "frame-type")
         payload = item["payloadRef"]["id"]["_value"]
-        check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_~+=/-]{1,255}", payload), "frame-id")
+        check(FRAME_ID.fullmatch(payload), "frame-id")
         selected[name] = payload
     return selected
 
 
 def frame_bytes(path, remaining):
-    check(path.name in {name + ".png" for name in SCREENS} and path.resolve() == path, "frame-path")
+    check(
+        path.name in {name + ".png" for name in SCREENS}
+        and path.is_absolute()
+        and not path.is_symlink()
+        and path.parent.resolve() == path.parent,
+        "frame-path",
+    )
     info = path.lstat()
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 45 <= info.st_size <= remaining, "frame-size")
     data = path.read_bytes()
@@ -2110,8 +2303,18 @@ def frame_bytes(path, remaining):
         640 <= short <= 1600 and 1.6 <= long / short <= 2.4 and (width > height) == path.stem.endswith("-wide"),
         "frame-extent",
     )
+    # Only fixed, public color/scale descriptors. Profiles, free text, iDOT,
+    # orientation, animations and unknown ImageIO metadata are not evidence.
+    descriptors = {
+        b"sRGB": {bytes([intent]) for intent in range(4)},
+        b"gAMA": {(45455).to_bytes(4, "big")},
+        b"cHRM": {b"".join(x.to_bytes(4, "big") for x in (31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000))},
+        b"pHYs": {ppm.to_bytes(4, "big") * 2 + b"\x01" for ppm in (2835, 3780)},
+        b"cICP": {b"\x01\x0d\x00\x01"},
+    }
     offset = 8
-    pixels = False
+    seen = set()
+    compressed = bytearray()
     while offset < len(data):
         size = int.from_bytes(data[offset : offset + 4], "big")
         kind = data[offset + 4 : offset + 8]
@@ -2120,15 +2323,25 @@ def frame_bytes(path, remaining):
             end <= len(data) and zlib.crc32(data[offset + 4 : end - 4]) == int.from_bytes(data[end - 4 : end], "big"),
             "frame-crc",
         )
-        check(
-            kind in {b"IHDR", b"IDAT", b"IEND", b"iCCP", b"sRGB", b"gAMA", b"cHRM", b"pHYs", b"cICP"}
-            and (kind == b"IHDR") == (offset == 8)
-            and (kind == b"IEND") == (end == len(data)),
-            "frame-chunk",
-        )
-        pixels |= kind == b"IDAT" and size > 0
+        body = data[offset + 8 : end - 4]
+        if kind == b"IHDR":
+            check(offset == 8 and body[8:] in (b"\x08\x02\0\0\0", b"\x08\x06\0\0\0"), "frame-header")
+        elif kind == b"IDAT":
+            compressed.extend(body)
+        elif kind == b"IEND":
+            check(end == len(data) and not body, "frame-end")
+        else:
+            check(kind not in seen and b"IDAT" not in seen and body in descriptors.get(kind, ()), "frame-chunk")
+        seen.add(kind)
         offset = end
-    check(pixels, "frame-empty")
+    stride = 1 + width * (3 if data[25] == 2 else 4)
+    decoder = zlib.decompressobj()
+    try:
+        pixels = decoder.decompress(compressed, stride * height + 1)
+    except zlib.error:
+        raise ResultError("frame-deflate") from None
+    check(decoder.eof and not decoder.unused_data and len(pixels) == stride * height, "frame-pixels")
+    check(all(value <= 4 for value in pixels[::stride]), "frame-filter")
     return data
 
 
@@ -2139,65 +2352,74 @@ def screens(work):
     raw.mkdir()
 
     def get(*args):
-        data = capture(
-            "xcrun",
-            "xcresulttool",
-            "get",
-            "object",
-            "--legacy",
-            "--path",
-            str(bundle),
-            "--format",
-            "json",
-            *args,
-            timeout=5,
-        )
+        command = args if args and args[0] == "test-results" else ("object", "--legacy", "--format", "json", *args)
+        data = capture("xcrun", "xcresulttool", "get", *command, "--path", str(bundle), timeout=5)
         return json.loads(data, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
 
-    # Resolve references in this UI invocation only. Never bulk-export activities.
-    (action,) = get()["actions"]["_values"]
-    plan = get("--id", action["actionResult"]["testsRef"]["id"]["_value"])
-    chosen = {}
-    seen = set()
-    for test in objects(plan, "ActionTestMetadata"):
-        ident = test["identifier"]["_value"]
-        method = ident.removeprefix("PairingTests/").removesuffix("()")
-        if method not in SCREENS.values():
-            continue
-        check(
-            ident in ("PairingTests/" + method, "PairingTests/" + method + "()") and method not in seen, "frame-owner"
-        )
-        seen.add(method)
-        summary = get("--id", test["summaryRef"]["id"]["_value"])
-        selected = frame_ids(objects(summary, "ActionTestAttachment"), method)
-        check(not chosen.keys() & selected.keys(), "frame-duplicate")
-        chosen.update(selected)
-    check(chosen and len(set(chosen.values())) == len(chosen), "frame-selection")
-    print(f"Synthetic selected={len(chosen)} missing={len(SCREENS) - len(chosen)}", flush=True)
+    # This phase runs even after validation failed. Re-establish identity from the
+    # same bundle without requiring a passing test verdict or trusting display names.
+    errors = (KeyError, TypeError, AttributeError, ValueError, DiagnosticFailure, OSError)
+    try:
+        # Both records are written before boot confirmation and retained through shutdown.
+        path = work / "destination"
+        pending = work / "boot-pending"
+        for record in (path, pending):
+            check(
+                record.resolve() == record
+                and record.is_file()
+                and record.stat().st_nlink == 1
+                and record.stat().st_size == 36,
+                "frame-destination",
+            )
+        phone = path.read_text()
+        check(pending.read_text() == phone, "frame-destination")
+        check(re.fullmatch(r"[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}", phone), "frame-destination")
+        devices = get("test-results", "summary")["devicesAndConfigurations"]
+        check(type(devices) is list and len(devices) == 1 and devices[0]["device"]["deviceId"] == phone, "frame-device")
+        tree = get("test-results", "tests")
+        check(tree["devices"], "frame-device")
+        expected = required_tests()[UI]
+        found, _, _, _, unsupported, bundles, empty, _ = tree_evidence(tree, phone, UI, expected)
+        check(bundles and not empty and not unsupported, "frame-tree")
+        plan_id = frame_action(get(), phone)
+        owners, incomplete = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found})
+        check(plan_id not in owners, "frame-plan")
+        chosen, invalid = frame_selection(owners, get, plan_id)
+        incomplete |= invalid
+    except (*errors, IndexError, RecursionError, OverflowError):
+        raise ResultError("frame-provenance") from None
     remaining = 20 * 1024 * 1024
     images = {}
+    attempted = set()
     for name, ref in chosen.items():
         path = raw / (name + ".png")
         check(not path.exists() and not path.is_symlink(), "frame-existing")
-        capture(
-            "xcrun",
-            "xcresulttool",
-            "export",
-            "object",
-            "--legacy",
-            "--path",
-            str(bundle),
-            "--id",
-            ref,
-            "--type",
-            "file",
-            "--output-path",
-            str(path),
-            timeout=5,
-        )
-        images[path.name] = frame_bytes(path, remaining)
+        attempted.add(path.name)
+        try:
+            capture(
+                "xcrun",
+                "xcresulttool",
+                "export",
+                "object",
+                "--legacy",
+                "--path",
+                str(bundle),
+                "--id",
+                ref,
+                "--type",
+                "file",
+                "--output-path",
+                str(path),
+                timeout=5,
+            )
+            images[path.name] = frame_bytes(path, remaining)
+        except errors:
+            incomplete = True
+            continue
         remaining -= len(images[path.name])
-    check({p.name for p in raw.iterdir()} == images.keys(), "frame-extra")
+    print(f"Synthetic validated={len(images)} missing={len(SCREENS) - len(images)}", flush=True)
+    check({p.name for p in raw.iterdir()} <= attempted, "frame-extra")
+    check(images, "frame-selection")
     stage = work / "screens"
     stage.mkdir()
     for filename, data in images.items():
@@ -2206,11 +2428,16 @@ def screens(work):
         check(frame_bytes(stage / filename, len(data)) == data, "frame-copy")
         print(f"Synthetic frame {filename} sha256={sha256(data).hexdigest()}", flush=True)
     check({p.name for p in stage.iterdir()} == images.keys(), "frame-extra")
+    check(capture_end is None or time.monotonic() < capture_end, "frame-deadline")
+    # Only this final readback authorizes upload. The evidence verdict stays independent.
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        output.write("validated=true\n")
+    check(not incomplete and len(images) == len(SCREENS), "frame-incomplete")
 
 
 def main(phase, work):
     global capture_end
-    require(reviewed_slot(), "Outside the reviewed private push, runner or attempt")
+    require(reviewed_slot(), "Outside the reviewed public push, runner or attempt")
 
     require(
         Path.cwd() == ROOT

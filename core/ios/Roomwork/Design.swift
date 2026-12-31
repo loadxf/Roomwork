@@ -107,7 +107,7 @@ struct Page<Content: View, Footer: View>: View {
     }
 
     var body: some View {
-        let inline = height == .compact || size.isAccessibilitySize
+        let inline = height == .compact || size >= .xxxLarge
         VStack(alignment: .leading, spacing: 0) {
             if !inline {
                 if store.inbox != nil { ConnectionBar() }
@@ -130,7 +130,6 @@ struct Page<Content: View, Footer: View>: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Color.page)
             .clipped()
-            .padding(.horizontal, shared ? 0 : 8)
             .foregroundStyle(Color.ink)
             .tint(Color.action)
             .refreshable { await store.refresh() }
@@ -206,6 +205,7 @@ struct Composer: View {
     var body: some View {
         let draft = Binding(get: { store.draft(key) }, set: { store.edit(key, text: $0) })
         VStack(alignment: .leading, spacing: 4) {
+            if shared { Divider().overlay(Color.slate).padding(.bottom, 8) }
             if draft.wrappedValue.unicodeScalars.count > 16384 {
                 Text("Shorten this to 16,384 characters.").foregroundStyle(shared ? Color.danger : Color.orangeFlag)
             }
@@ -214,10 +214,10 @@ struct Composer: View {
             TextField(prompt, text: draft, prompt: Text(verbatim: prompt).foregroundColor(Color.slate), axis: .vertical)
                 .accessibilityIdentifier("composer")
                 .accessibilityLabel(Text(verbatim: prompt)).textFieldStyle(.plain)
-                .foregroundStyle(Color.ink).tint(Color.action).padding(10)
+                .foregroundStyle(Color.ink).tint(Color.action).padding(10).frame(minHeight: 44)
                 .background(Color.page, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.slate))
-                .lineLimit(1...(size.isAccessibilitySize ? 2 : 6))
+                .lineLimit(1...(size >= .xxxLarge ? 2 : 6))
                 .autocorrectionDisabled().textInputAutocapitalization(.sentences)
                 .disabled(store.busy || store.local?.pending?.draft == key)
             Button {
@@ -225,6 +225,7 @@ struct Composer: View {
                 Task { await submit(text) }
             } label: { Label(action, systemImage: shared ? "door.left.hand.open" : "lock") }
                 .buttonStyle(Primary(onForest: !shared)).disabled(!store.writable || !draft.wrappedValue.sendableText)
-        }.padding(12).background(shared ? Color.page : Color.forest, ignoresSafeAreaEdges: [])
+        }.padding(.horizontal, 16).padding(.vertical, 12)
+            .background(shared ? Color.page : Color.forest, ignoresSafeAreaEdges: [])
     }
 }

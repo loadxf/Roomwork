@@ -5,7 +5,7 @@ struct WorkView: View {
     @Binding var selectedTab: DeskTab
     @State private var abandoning: Mutation?
     var body: some View {
-        Page(title: "Work", audience: "Your private overview") {
+        Page(title: "Work", audience: "Your private overview", scrollID: "work-page") {
             if let data = store.inbox {
                 let work = data.objectives.sorted { $0.updatedAt > $1.updatedAt }
                 let requests = data.intakes.filter(\.open)
@@ -144,7 +144,8 @@ struct StopControl: View {
         let label = store.offline ? "Queue Stop" : "Stop"
         Button(action: action) {
             Label(label, systemImage: "stop.fill")
-                .font(.headline).frame(minHeight: 44).padding(.horizontal, 12)
+                .font(.headline).fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 44, minHeight: 44).padding(.horizontal, 12)
                 .foregroundStyle(Color.danger)
                 .background(Color.page, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.danger))
@@ -224,9 +225,10 @@ struct GoalView: View {
                 Button("Check room access") { Task { await store.loadRoom(roomId) } }.buttonStyle(TextAction())
             } else { ProgressView("Checking room access…") }
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let goal, goal.stoppable {
-                StopButton(goal: goal).padding(8).frame(maxWidth: .infinity).background(Color.page)
+                StopButton(goal: goal).padding(.horizontal, 16).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity).background(Color.page).overlay(alignment: .top) { Divider() }
             }
         }
         .task(id: store.lastSync) { await store.loadRoom(roomId) }

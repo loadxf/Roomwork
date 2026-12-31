@@ -24,10 +24,11 @@ struct PMView: View {
             }
         } footer: {
             VStack(spacing: 0) {
+                Divider().overlay(Color.slate)
                 Picker("Message purpose", selection: $thought) {
                     Text("Request").tag(false)
                     Text("Thought").tag(true)
-                }.pickerStyle(.segmented).padding(.horizontal, 12).padding(.top, 8)
+                }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.vertical, 8)
                 let key = thought ? "thought" : "request"
                 Composer(key: key, prompt: thought ? "A thought for later" : "Message PM privately",
                          action: thought ? "Keep as thought" : "Send to PM") { text in
@@ -67,7 +68,7 @@ struct TaskIntake: View {
         } else {
             let room = store.inbox?.rooms.first { $0.id == roomId }
             let key = "task/\(roomId)"
-            Page(title: "New task", audience: "Private to you and PM", scrollID: "pm-page") {
+            Page(title: "New task", audience: "Private to you and PM", scrollID: "task-intake-page") {
                 Heading("Draft for \(room?.name ?? "this project")")
                 Text("First send your request privately. Then choose the exact lines to share. Include constraints and keep personal details on separate lines.")
                 Text("This starts a separate request. It won’t change an existing task.")

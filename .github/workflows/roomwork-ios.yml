@@ -13,11 +13,19 @@ concurrency:
 jobs:
   ios:
     if: >-
+      github.server_url == 'https://github.com' &&
       github.repository == 'loadxf/Roomwork' && github.repository_id == '1516185299' &&
-      github.event.repository.private && github.event_name == 'push' &&
-      github.ref == 'refs/heads/ios/core-test' && github.run_number == '19' && github.run_attempt == '1' &&
-      github.event.before == 'c42f9f52835cbb5841d30dd323b20187917ad50b' &&
-      !github.event.forced && !github.event.created && !github.event.deleted
+      github.actor == 'loadxf' && github.triggering_actor == 'loadxf' &&
+      github.workflow == 'Roomwork iOS' &&
+      github.workflow_ref == 'loadxf/Roomwork/.github/workflows/roomwork-ios.yml@refs/heads/ios/core-test' &&
+      github.workflow_sha == github.sha &&
+      github.event_name == 'push' && github.ref == 'refs/heads/ios/core-test' &&
+      github.run_number == '20' && github.run_attempt == '1' &&
+      github.event.before == '1d5d511b7b3dddf6eb98cfe19af611d40e8fb0a5' &&
+      github.event.repository.visibility == 'public' &&
+      toJSON(github.event.repository.private) == 'false' && toJSON(github.event.repository.fork) == 'false' &&
+      toJSON(github.event.forced) == 'false' && toJSON(github.event.created) == 'false' &&
+      toJSON(github.event.deleted) == 'false'
     runs-on: macos-26
     timeout-minutes: 30
     defaults:
@@ -25,7 +33,12 @@ jobs:
         working-directory: core/ios
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      ROOMWORK_PRIVATE: ${{ github.event.repository.private }}
+      ROOMWORK_VISIBILITY: ${{ github.event.repository.visibility }}
+      ROOMWORK_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+      ROOMWORK_FORK: ${{ toJSON(github.event.repository.fork) }}
+      ROOMWORK_FORCED: ${{ toJSON(github.event.forced) }}
+      ROOMWORK_CREATED: ${{ toJSON(github.event.created) }}
+      ROOMWORK_DELETED: ${{ toJSON(github.event.deleted) }}
       ROOMWORK_PUSH_BASE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,11 +58,11 @@ jobs:
         timeout-minutes: 1
         run: python3 -I -B CI/apple.py screens
       - name: Preserve synthetic app frames
-        if: always() && steps.frames.outcome == 'success'
+        if: always() && steps.frames.outputs.validated == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 1
         with:
-          name: roomwork-j19-synthetic
+          name: roomwork-j20-synthetic
           path: ${{ runner.temp }}/roomwork/screens/*.png
           retention-days: 1
           if-no-files-found: error

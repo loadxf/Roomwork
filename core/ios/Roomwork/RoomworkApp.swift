@@ -48,7 +48,10 @@ struct RoomworkApp: App {
                 .accessibilityHidden(phase != .active)
                 if phase != .active {
                     Color.forest.ignoresSafeArea()
-                    Label("Roomwork locked", systemImage: "lock.fill").foregroundStyle(Color.ivory).padding()
+                    ViewThatFits {
+                        Label("Roomwork locked", systemImage: "lock.fill").fixedSize()
+                        Image(systemName: "lock.fill").accessibilityLabel("Roomwork locked")
+                    }.foregroundStyle(Color.ivory).padding()
                 }
             }
             #if DEBUG && targetEnvironment(simulator)
@@ -98,10 +101,17 @@ struct RoomworkApp: App {
 private struct FixtureAppearance: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         let args = ProcessInfo.processInfo.arguments
-        if (PairedFixture.enabled || args.contains("-OfflinePairingFixture")) && args.contains("-VisualFixture") {
-            content.overlay(alignment: .topLeading) { FixtureTraits() }
-                .preferredColorScheme(args.contains("-FixtureDark") ? .dark : .light)
-                .dynamicTypeSize(args.contains(UIContentSizeCategory.accessibilityMedium.rawValue) ? .accessibility1 : .large)
+        let paired = PairedFixture.enabled
+        let pairing = args.contains("-OfflinePairingFixture")
+        if paired != pairing && args.contains("-VisualFixture") {
+            let size: DynamicTypeSize = args.contains(UIContentSizeCategory.accessibilityMedium.rawValue) ? .accessibility1 :
+                args.contains(UIContentSizeCategory.accessibilityExtraExtraExtraLarge.rawValue) ? .accessibility5 :
+                args.contains(UIContentSizeCategory.extraExtraExtraLarge.rawValue) ? .xxxLarge : .large
+            content.overlay(alignment: .topLeading) {
+                FixtureTraits().allowsHitTesting(false)
+            }
+            .preferredColorScheme(args.contains("-FixtureDark") ? .dark : .light)
+            .dynamicTypeSize(size)
         } else {
             content
         }
@@ -116,9 +126,11 @@ private struct FixtureTraits: View {
 
     var body: some View {
         let color = scheme == .dark ? "dark" : "light"
-        let type = size == .accessibility1 ? "ax1" : (size == .large ? "large" : "other")
+        let type = size == .accessibility1 ? "ax1" : size == .accessibility5 ? "ax5" :
+            size == .xxxLarge ? "xxxl" : size == .large ? "large" : "other"
         let shape = height == .compact ? "compact" : (height == .regular ? "regular" : "other")
-        Color.clear.frame(width: 1, height: 1)
+        // A known point in the unmodified screen image disambiguates upright and inverted frames.
+        Color(.sRGB, red: 1, green: 0, blue: 1).frame(width: 4, height: 4)
             .accessibilityElement(children: .ignore)
             .accessibilityIdentifier("fixture-traits-\(color)-\(type)-\(shape)")
             .accessibilityLabel("Offline display")
@@ -304,8 +316,7 @@ struct LockedView: View {
                     }
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(Color.ink)
-                    .background(Color.page, in: RoundedRectangle(cornerRadius: 20))
-                    .padding(.horizontal, 8).padding(.bottom, 16)
+                    .padding(.bottom, 16)
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -404,6 +415,9 @@ struct PairView: View {
                 if invalid {
                     WarningLine(Failure.origin.message).accessibilityElement(children: .combine)
                         .accessibilityIdentifier("address-error").id("validation")
+                        #if DEBUG && targetEnvironment(simulator)
+                        .accessibilityValue(Text(verbatim: UnpairedFixture.enabled ? "attempt-\(validationAttempt)" : ""))
+                        #endif
                 }
                 Button("Review address") {
                     do { _ = try Endpoint(origin); invalid = false; confirmed = true; store.notice = nil }

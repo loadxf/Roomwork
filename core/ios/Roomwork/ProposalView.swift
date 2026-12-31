@@ -109,9 +109,10 @@ struct ProposalView: View {
                 }
             } else { Text("Proposal unavailable. Check the included devices on desktop.") }
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let item, item.stoppable {
-                ProposalStop(item: item).padding(8).frame(maxWidth: .infinity).background(Color.page)
+                ProposalStop(item: item).padding(.horizontal, 16).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity).background(Color.page).overlay(alignment: .top) { Divider() }
             }
         }
         .task(id: identity) { await inspect() }

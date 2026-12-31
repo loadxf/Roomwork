@@ -983,6 +983,9 @@ final class RecoveryTests: XCTestCase {
                         XCTAssertEqual(script.requests.count, before)
                         XCTAssertEqual(store.pending.first?.command.id, stop.id)
                         XCTAssertNotNil(vault.state)
+                        XCTAssertEqual(vault.state?.stops.count, 1)
+                        XCTAssertEqual(vault.state?.stops.first?.command.id, stop.id)
+                        XCTAssertFalse(store.busy)
                     }
                     if path != "unauthorized" { clock = expiry }
                     switch path {
@@ -1015,7 +1018,11 @@ final class RecoveryTests: XCTestCase {
     @MainActor func testWorkspaceVisualSymbolsResolve() {
         XCTAssertNotNil(UIImage(systemName: "lock.shield"))
         XCTAssertNotNil(UIImage(systemName: "lock.shield.fill"))
-        for symbol in ["tray.full", "door.left.hand.open", "checklist", "lock.fill", "person.2.fill", "stop.fill"] {
+        for symbol in ["tray.full", "door.left.hand.open", "checklist", "lock.fill", "person.2.fill", "stop.fill",
+                       "arrow.clockwise", "lock", "clock", "exclamationmark.triangle", "gearshape", "checkmark",
+                       "wifi.slash", "xmark", "chevron.right", "note.text", "checkmark.circle.fill", "circle",
+                       "checkmark.shield", "chevron.left.forwardslash.chevron.right", "info.circle", "person.fill",
+                       "person.2", "plus"] {
             XCTAssertNotNil(UIImage(systemName: symbol), symbol)
         }
     }
