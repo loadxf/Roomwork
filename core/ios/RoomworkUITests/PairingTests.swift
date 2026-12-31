@@ -19,6 +19,17 @@ private extension CGRect {
 
     var targetSized: Bool { usable && width + 1e-8 >= 44 && height + 1e-8 >= 44 }
 
+    // A docked software keyboard can have symmetric side gutters and a small bottom gap.
+    func docked(in app: CGRect) -> Bool {
+        guard app.encloses(self) else { return false }
+        let fraction: CGFloat = app.width > app.height ? 0.75 : 0.90
+        let left = minX - app.minX
+        let right = app.maxX - maxX
+        return app.maxY - maxY <= 8 && abs(left - right) <= 2
+            && width >= fraction * app.width && height >= max(120, 0.20 * app.height)
+            && height <= 0.65 * app.height
+    }
+
     func visible(in window: CGRect, nav: CGRect?, tab: CGRect?, keys: CGRect?) -> CGRect {
         guard usable, window.usable else { return .zero }
         let area = intersection(window)
@@ -337,40 +348,58 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(reset.exists)
     }
 
-    // Reject predictive text, AutoFill and unknown keys. An extra window may contain
-    // only transparent accessibility containers leading to the verified keyboard.
+    // An unmarked window needs the verified keyboard. AX emptiness cannot prove transparency.
     private func keyboardNode(_ type: XCUIElement.ElementType, label: String = "", title: String = "",
                               placeholder: String? = nil, identifier: String = "", value: Any? = nil,
-                              leaf: Bool = false, inside: Bool = false, root: Bool = false) -> Bool {
+                              leaf: Bool = false, inside: Bool = false, root: Bool = false,
+                              zeroFrame: Bool = false) -> Bool {
         guard placeholder == nil || placeholder == "" else { return false }
         switch type {
         case .keyboard:
             return !inside && !leaf && value == nil && (label.isEmpty || label == "Keyboard")
                 && (title.isEmpty || title == "Keyboard") && (identifier.isEmpty || identifier == "Keyboard")
         case .key, .button:
-            guard inside, leaf, label.utf8.allSatisfy({ $0 < 128 }),
-                  title.isEmpty || title == label, identifier.isEmpty || identifier == label else { return false }
+            guard inside, leaf, label.utf8.count <= 32, label.utf8.allSatisfy({ $0 < 128 }) else { return false }
             let allowed = ["shift", "delete", "space", "return", "go", "more", "numbers", "123",
                            "emoji", "dictate", "dictation", "next keyboard", ".", "/", ":", ".com", "-", "@"]
             let key = label.lowercased()
             let letter = key.utf8.count == 1 && key.utf8.allSatisfy { (97...122).contains($0) }
-            guard letter || allowed.contains(key) else { return false }
+            let aliases = ["more, numbers": "123", "numbers": "123", "123": "numbers",
+                           "start dictation": "dictation", "dictation": "dictate",
+                           "dock keyboard": "dock", "next keyboard": "globe"]
+            let punctuation = [",", "?", "!", "'", ";", "_", "#", "&", "(", ")", "\""]
+            guard letter || allowed.contains(key) || aliases[key] != nil
+                    || (type == .key && punctuation.contains(key)) else { return false }
+            guard [title, identifier].allSatisfy({ $0.isEmpty || $0 == label || $0 == aliases[key] }) else { return false }
             guard let value else { return true }
             guard let text = value as? String else { return false }
             return ["", "0", "1", label, key].contains(text)
         case .window, .other:
-            return (type == .other || (root && !inside)) && !leaf && value == nil
+            let spacer = type == .other && inside && zeroFrame
+            return (type == .other || (root && !inside)) && (!leaf || spacer) && value == nil
                 && label.isEmpty && title.isEmpty && identifier.isEmpty
         default: return false
         }
     }
 
-    @MainActor private func keyboardOnly(_ node: XCUIElementSnapshot, inside: Bool = false, depth: Int = 0) -> Bool {
-        guard depth <= 24, node.elementType != .keyboard || node.frame.usable,
-              keyboardNode(node.elementType, label: node.label, title: node.title, placeholder: node.placeholderValue,
-                           identifier: node.identifier, value: node.value, leaf: node.children.isEmpty,
-                           inside: inside, root: depth == 0) else { return false }
-        return node.children.allSatisfy { keyboardOnly($0, inside: inside || node.elementType == .keyboard, depth: depth + 1) }
+    @MainActor private func keyboardOnly(_ tree: XCUIElementSnapshot, keys: CGRect) -> Bool {
+        var budget = 256
+        var found = false
+        @MainActor func visit(_ node: XCUIElementSnapshot, inside: Bool, depth: Int) -> Bool {
+            guard depth <= 24, budget > 0 else { return false }
+            budget -= 1
+            let children = node.children
+            let keyboard = node.elementType == .keyboard
+            if keyboard {
+                guard !found, keys.matches(node.frame) else { return false }
+                found = true
+            }
+            guard keyboardNode(node.elementType, label: node.label, title: node.title, placeholder: node.placeholderValue,
+                               identifier: node.identifier, value: node.value, leaf: children.isEmpty,
+                               inside: inside, root: depth == 0, zeroFrame: node.frame == .zero) else { return false }
+            return children.allSatisfy { visit($0, inside: inside || keyboard, depth: depth + 1) }
+        }
+        return visit(tree, inside: false, depth: 0) && found
     }
 
     private func emptyComposer(_ value: Any?) -> Bool {
@@ -383,6 +412,29 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(keyboardNode(.window, root: true))
         XCTAssertTrue(keyboardNode(.keyboard, label: "Keyboard"))
         XCTAssertTrue(keyboardNode(.key, label: "A", title: "A", identifier: "A", leaf: true, inside: true))
+        XCTAssertTrue(keyboardNode(.key, label: "?", leaf: true, inside: true))
+        XCTAssertTrue(keyboardNode(.key, label: "more, numbers", identifier: "123", leaf: true, inside: true))
+        XCTAssertTrue(keyboardNode(.button, label: "Start Dictation", identifier: "dictation", leaf: true, inside: true))
+        XCTAssertTrue(keyboardNode(.button, label: "Dock Keyboard", identifier: "dock", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.key, label: "numbers", identifier: "dictation", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.button, label: "?", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.button, label: "AutoFill", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.key, label: "Test", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.staticText, label: "a", leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.other, identifier: "predictive", inside: true))
+        XCTAssertFalse(keyboardNode(.other, label: "a", inside: true))
+        XCTAssertFalse(keyboardNode(.other, placeholder: "a", inside: true))
+        XCTAssertFalse(keyboardNode(.other, value: "", inside: true))
+        XCTAssertFalse(keyboardNode(.alert, inside: true))
+        XCTAssertFalse(keyboardNode(.sheet, inside: true))
+        XCTAssertFalse(keyboardNode(.webView, inside: true))
+        XCTAssertFalse(keyboardNode(.window, leaf: true, root: true))
+        XCTAssertTrue(keyboardNode(.other, leaf: true, inside: true, zeroFrame: true))
+        XCTAssertFalse(keyboardNode(.other, leaf: true, zeroFrame: true))
+        XCTAssertFalse(keyboardNode(.other, leaf: true, inside: true))
+        XCTAssertFalse(keyboardNode(.other, title: "a", leaf: true, inside: true, zeroFrame: true))
+        XCTAssertFalse(keyboardNode(.other, value: "a", leaf: true, inside: true, zeroFrame: true))
+        XCTAssertFalse(keyboardNode(.button, leaf: true, inside: true, zeroFrame: true))
         XCTAssertFalse(keyboardNode(.window, inside: true))
         XCTAssertFalse(keyboardNode(.window))
         XCTAssertFalse(keyboardNode(.keyboard, inside: true))
@@ -398,6 +450,34 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(emptyComposer(1) || emptyComposer("Unexpected"))
     }
 
+    private enum CaptureStage: Int {
+        case settle = 1, before = 2, after = 3, image = 4
+    }
+
+    private enum CaptureGuard: Int {
+        case target = 1, foreground = 2, traits = 3, keyboardCount = 4, identity = 5, orientation = 6
+        case unstable = 7, geometry = 8, overlay = 9, keyboardShape = 10, keyboardTree = 11
+        case editable = 12, value = 13, extraWindow = 14, keyboardWindow = 15, markedWindow = 16
+        case windowTarget = 17, hittable = 18, changed = 19, keyboardSnapshot = 20
+        case bitmap = 21, rotation = 22, extent = 23, color = 24, upright = 25
+        case black = 26, brightness = 27, destination = 28, encoding = 29
+    }
+
+    private func ordinal(for name: String) -> Int? {
+        switch name {
+        case "work-light": return 1
+        case "work-wide": return 2
+        case "shared-light": return 3
+        case "private-light": return 4
+        case "shared-dark": return 5
+        case "private-dark": return 6
+        case "typing-wide": return 7
+        case "locked-large": return 8
+        case "address-large": return 9
+        default: return nil
+        }
+    }
+
     @MainActor private func captureScreen(_ name: String, app: XCUIApplication, showing element: XCUIElement,
                                           expected: String, input: String? = nil,
                                           file: StaticString = #filePath, line: UInt = #line) {
@@ -405,91 +485,117 @@ final class PairingTests: XCTestCase {
         let marker = traits(app, expected)
         let wide = expected.hasSuffix("-compact")
         let dark = expected.hasPrefix("dark-")
-        @MainActor func missing(_ reason: String) {
-            // A refused frame must fail the test without aborting independent checks.
+        guard let ordinal = ordinal(for: name) else {
+            return XCTFail("Unknown synthetic frame", file: file, line: line)
+        }
+        @MainActor func missing(_ stage: CaptureStage, _ reason: CaptureGuard) {
+            // Only the final refusal travels over the UI diagnostic stream.
+            NSLog("%@", "RWCAP:\(ordinal):\(stage.rawValue):\(reason.rawValue)")
             let previous = continueAfterFailure
             continueAfterFailure = true
-            XCTFail("Synthetic frame unavailable: " + name + " " + reason, file: file, line: line)
+            XCTFail("Synthetic frame unavailable", file: file, line: line)
             continueAfterFailure = previous
         }
-        guard element.exists, let subject = try? element.snapshot() else { return missing("target") }
+        guard element.exists, let subject = try? element.snapshot() else { return missing(.settle, .target) }
         var sample: (CGRect, CGRect, CGRect, CGRect?)?
+        var refusal = CaptureGuard.unstable
         guard stable(timeout: 5, {
-            guard app.state == .runningForeground, marker.exists, element.exists,
-                  app.keyboards.count == (input == nil ? 0 : 1),
-                  element.elementType == subject.elementType, element.identifier == subject.identifier,
-                  element.label == subject.label,
-                  XCUIDevice.shared.orientation == (wide ? .landscapeLeft : .portrait),
-                  wide ? app.frame.width > app.frame.height : app.frame.height > app.frame.width else { return nil }
-            let frames = (app.frame, marker.frame, element.frame, input == nil ? nil : app.keyboards.element.frame)
+            sample = nil
+            guard app.state == .runningForeground else { refusal = .foreground; return nil }
+            guard marker.exists else { refusal = .traits; return nil }
+            guard element.exists else { refusal = .target; return nil }
+            guard app.keyboards.count == (input == nil ? 0 : 1) else { refusal = .keyboardCount; return nil }
+            guard element.elementType == subject.elementType, element.identifier == subject.identifier,
+                  element.label == subject.label else { refusal = .identity; return nil }
+            let bounds = app.frame
+            guard XCUIDevice.shared.orientation == (wide ? .landscapeLeft : .portrait),
+                  wide ? bounds.width > bounds.height : bounds.height > bounds.width
+            else { refusal = .orientation; return nil }
+            let frames = (bounds, marker.frame, element.frame, input == nil ? nil : app.keyboards.element.frame)
+            guard frames.1.usable else { refusal = .traits; return nil }
+            let values = [frames.0, frames.1, frames.2, frames.3].compactMap { $0 }
+            guard values.allSatisfy(\.usable) else { refusal = .geometry; return nil }
+            refusal = .unstable
             sample = frames
-            return [frames.0, frames.1, frames.2, frames.3].compactMap { $0 }
-        }), let (frame, anchor, target, keys) = sample else { return missing("traits") }
+            return values
+        }), let (frame, anchor, target, keys) = sample else { return missing(.settle, refusal) }
         let display = UIScreen.main.bounds.size
         let scale = UIScreen.main.scale
         let markerID = "fixture-traits-" + expected
 
-        @MainActor func owned() -> Bool {
-            guard app.state == .runningForeground, marker.exists, app.frame.matches(frame), frame.encloses(anchor),
-                  anchor.matches(marker.frame), abs(frame.minX) < 1e-8, abs(frame.minY) < 1e-8,
+        @MainActor func owned() -> CaptureGuard? {
+            guard app.state == .runningForeground else { return .foreground }
+            guard marker.exists, frame.encloses(anchor), anchor.matches(marker.frame) else { return .traits }
+            guard app.frame.matches(frame), abs(frame.minX) < 1e-8, abs(frame.minY) < 1e-8,
                   abs(min(display.width, display.height) - min(frame.width, frame.height)) < 1e-8,
-                  abs(max(display.width, display.height) - max(frame.width, frame.height)) < 1e-8,
-                  XCUIDevice.shared.orientation == (wide ? .landscapeLeft : .portrait),
-                  app.alerts.count == 0, app.sheets.count == 0, app.popovers.count == 0,
-                  app.menus.count == 0, app.secureTextFields.count == 0, app.webViews.count == 0,
-                  app.descendants(matching: .any).matching(identifier: markerID).count == 1,
-                  element.exists, element.elementType == subject.elementType, element.identifier == subject.identifier,
-                  element.label == subject.label, target.matches(element.frame), frame.encloses(target),
-                  app.keyboards.count == (input == nil ? 0 : 1) else { return false }
+                  abs(max(display.width, display.height) - max(frame.width, frame.height)) < 1e-8 else { return .geometry }
+            guard XCUIDevice.shared.orientation == (wide ? .landscapeLeft : .portrait) else { return .orientation }
+            guard app.alerts.count == 0, app.sheets.count == 0, app.popovers.count == 0,
+                  app.menus.count == 0, app.secureTextFields.count == 0, app.webViews.count == 0 else { return .overlay }
+            guard app.descendants(matching: .any).matching(identifier: markerID).count == 1 else { return .traits }
+            guard element.exists, element.elementType == subject.elementType, element.identifier == subject.identifier,
+                  element.label == subject.label else { return .identity }
+            guard target.matches(element.frame), frame.encloses(target) else { return .geometry }
+            guard app.keyboards.count == (input == nil ? 0 : 1) else { return .keyboardCount }
             if let input {
                 let keyboard = app.keyboards.element
-                guard let keys, let tree = try? keyboard.snapshot(), keys.matches(tree.frame), frame.encloses(tree.frame),
-                      abs(tree.frame.maxY - frame.maxY) < 1e-8, abs(tree.frame.width - frame.width) < 1e-8,
-                      tree.elementType == .keyboard, keyboardOnly(tree), keyboard.keys.count >= 26,
-                      (input == "Test" || input == "demo") else { return false }
+                guard let keys, let tree = try? keyboard.snapshot(), tree.elementType == .keyboard
+                else { return .keyboardSnapshot }
+                guard keys.matches(tree.frame), tree.frame.docked(in: frame), target.maxY <= keys.minY + 1e-8
+                else { return .keyboardShape }
+                guard keyboardOnly(tree, keys: keys), keyboard.keys.count >= 26 else { return .keyboardTree }
+                guard input == "Test" || input == "demo" else { return .value }
             }
             let editable = [app.textFields, app.textViews, app.searchFields].flatMap { $0.allElementsBoundByIndex }
             let expectedField = input == "demo" ? "origin" : "composer"
             if input != nil || element.identifier == "composer" {
-                guard editable.count == 1, editable.first?.identifier == expectedField else { return false }
-                if input == nil && !emptyComposer(editable[0].value) { return false }
-            } else if editable.count != 0 { return false }
+                guard editable.count == 1, editable.first?.identifier == expectedField else { return .editable }
+                if input == nil && !emptyComposer(editable[0].value) { return .value }
+            } else if editable.count != 0 { return .editable }
             var found = false
+            var keyboardWindow = false
             for window in app.windows.allElementsBoundByIndex {
                 let marks = window.descendants(matching: .any).matching(identifier: markerID)
                 if marks.count == 0 {
-                    guard input != nil, window.keyboards.count == 1, let tree = try? window.snapshot(),
-                          tree.elementType == .window, keyboardOnly(tree), frame.encloses(window.frame),
-                          window.keyboards.element.frame.matches(app.keyboards.element.frame) else { return false }
+                    guard input != nil, let keys, !keyboardWindow, window.keyboards.count == 1 else { return .extraWindow }
+                    guard let tree = try? window.snapshot(), tree.elementType == .window,
+                          keyboardOnly(tree, keys: keys), frame.encloses(window.frame),
+                          window.keyboards.element.frame.matches(keys), app.keyboards.element.frame.matches(keys)
+                    else { return .keyboardWindow }
+                    keyboardWindow = true
                     continue
                 }
                 guard !found, marks.count == 1, window.frame.matches(frame), marks.element.frame.matches(anchor),
-                      marks.element.label == "Offline display" else { return false }
+                      marks.element.label == "Offline display" else { return .markedWindow }
                 let targets = window.descendants(matching: subject.elementType).matching(
                     NSPredicate(format: "identifier == %@ AND label == %@", subject.identifier, subject.label))
-                guard targets.count == 1, target.matches(targets.element.frame) else { return false }
+                guard targets.count == 1, target.matches(targets.element.frame) else { return .windowTarget }
                 if let input {
                     let fields = window.descendants(matching: .any).matching(identifier: expectedField)
-                    guard fields.count == 1, fields.element.value as? String == input else { return false }
+                    guard fields.count == 1 else { return .editable }
+                    guard fields.element.value as? String == input else { return .value }
                 }
                 found = true
             }
-            return found && (input == "Test" || (element.isHittable && frame.intersects(element.frame)))
-                && app.state == .runningForeground && frame.matches(app.frame)
+            guard found else { return .markedWindow }
+            guard element.isHittable && frame.intersects(element.frame) else { return .hittable }
+            guard app.state == .runningForeground && frame.matches(app.frame) else { return .changed }
+            return nil
         }
 
-        guard owned() else { return missing("ownership") }
+        if let reason = owned() { return missing(.before, reason) }
         let image = XCUIScreen.main.screenshot().image
-        guard owned(), let raw = image.cgImage else { return missing("ownership") }
+        if let reason = owned() { return missing(.after, reason) }
+        guard let raw = image.cgImage else { return missing(.image, .bitmap) }
         let swapped: Bool
         switch image.imageOrientation {
         case .up, .down: swapped = false
         case .left, .right: swapped = true
-        default: return missing("orientation")
+        default: return missing(.image, .rotation)
         }
         let pixels = CGSize(width: swapped ? raw.height : raw.width, height: swapped ? raw.width : raw.height)
         guard scale == 2 || scale == 3, abs(pixels.width - frame.width * scale) < 1e-8,
-              abs(pixels.height - frame.height * scale) < 1e-8 else { return missing("extent") }
+              abs(pixels.height - frame.height * scale) < 1e-8 else { return missing(.image, .extent) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -497,12 +603,22 @@ final class PairingTests: XCTestCase {
         let upright = UIGraphicsImageRenderer(size: pixels, format: format).image { _ in
             UIImage(cgImage: raw, scale: 1, orientation: image.imageOrientation).draw(at: .zero)
         }
+        guard let source = upright.cgImage, source.width == Int(pixels.width), source.height == Int(pixels.height)
+        else { return missing(.image, .extent) }
+        // Use a fresh opaque sRGB buffer at native extent. Never forward source properties.
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: source.width, height: source.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return missing(.image, .color) }
+        context.draw(source, in: CGRect(origin: .zero, size: pixels))
+        guard let bitmap = context.makeImage() else { return missing(.image, .color) }
+        guard uprightMarker(bitmap, anchor: anchor, scale: scale) else { return missing(.image, .upright) }
+        if let reason = coverageFailure(bitmap, dark: dark) { return missing(.image, reason) }
         let encoded = NSMutableData()
-        guard let bitmap = upright.cgImage, uprightMarker(bitmap, anchor: anchor, scale: scale), populated(bitmap, dark: dark),
-              let output = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil)
-        else { return missing("pixels") }
+        guard let output = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil)
+        else { return missing(.image, .destination) }
         CGImageDestinationAddImage(output, bitmap, nil)
-        guard CGImageDestinationFinalize(output) else { return missing("encoding") }
+        guard CGImageDestinationFinalize(output) else { return missing(.image, .encoding) }
         let data = encoded as Data
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
         attachment.name = name
@@ -527,13 +643,13 @@ final class PairingTests: XCTestCase {
         }
     }
 
-    private func populated(_ image: CGImage, dark: Bool) -> Bool {
+    private func coverageFailure(_ image: CGImage, dark: Bool) -> CaptureGuard? {
         // Sample both halves of each axis. A rotated crop can leave an entire band black.
         var rgba = [UInt8](repeating: 0, count: 64 * 64 * 4)
         return rgba.withUnsafeMutableBytes { buffer in
             guard let context = CGContext(data: buffer.baseAddress, width: 64, height: 64, bitsPerComponent: 8,
                                           bytesPerRow: 256, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .color }
             context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
             var empty = [0, 0, 0, 0]
             var bright = 0
@@ -542,7 +658,8 @@ final class PairingTests: XCTestCase {
                 if light < 24 { empty[(i / 2048) * 2 + (i % 64) / 32] += 1 }
                 if light > 630 { bright += 1 }
             }
-            return empty.allSatisfy { $0 < 280 } && (dark ? bright < 900 : bright > 900)
+            guard empty.allSatisfy({ $0 < 280 }) else { return .black }
+            return (dark ? bright < 900 : bright > 900) ? nil : .brightness
         }
     }
 
@@ -558,9 +675,8 @@ final class PairingTests: XCTestCase {
 
         var consistent: Bool {
             [app, page, field, keys, tab, nav].allSatisfy(\.usable) && app.width > app.height
-                && app.encloses(page) && app.encloses(keys) && app.encloses(nav) && app.encloses(tab)
+                && app.encloses(page) && keys.docked(in: app) && app.encloses(nav) && app.encloses(tab)
                 && nav.maxY <= tab.minY && nav.maxY <= keys.minY
-                && abs(keys.maxY - app.maxY) <= 1e-8 && abs(keys.width - app.width) <= 1e-8
                 && nav.maxX > page.minX && nav.minX < page.maxX
                 && tab.maxX > page.minX && tab.minX < page.maxX
         }
@@ -587,6 +703,45 @@ final class PairingTests: XCTestCase {
         let keys = CGRect(x: 0, y: 180 + third, width: 852, height: 213 - third)
         let edge = CGRect(x: 59, y: 136 + third, width: 44, height: 44)
         let clip = page.visible(in: window, nav: nav, tab: tab, keys: keys)
+        XCTAssertTrue(keys.docked(in: window))
+        let landscape = CGRect(x: 0, y: 0, width: 874, height: 402)
+        let inset = CGRect(x: 75, y: 238, width: 724, height: 162)
+        let text = CGRect(x: 88, y: 167, width: 698, height: 22)
+        let layout = Layout(app: landscape, page: landscape, field: text, keys: inset,
+                            tab: CGRect(x: 0, y: 350, width: 874, height: 52),
+                            nav: CGRect(x: 0, y: 0, width: 874, height: 78))
+        XCTAssertTrue(layout.consistent)
+        XCTAssertTrue(layout.viewport.matches(CGRect(x: 0, y: 78, width: 874, height: 160)))
+        XCTAssertTrue(layout.viewport.encloses(text))
+        XCTAssertFalse(text.targetSized)
+        XCTAssertFalse(layout.viewport.encloses(text.offsetBy(dx: 0, dy: 49 + third)))
+        let send = CGRect(x: 742, y: 194, width: 44, height: 44)
+        XCTAssertTrue(send.targetSized && layout.viewport.encloses(send))
+        XCTAssertFalse(layout.viewport.encloses(send.offsetBy(dx: 0, dy: third)))
+        let wide = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let limit = CGRect(x: 101, y: 272, width: 600, height: 120)
+        XCTAssertTrue(limit.docked(in: wide))
+        XCTAssertFalse(limit.offsetBy(dx: third, dy: 0).docked(in: wide))
+        XCTAssertFalse(limit.offsetBy(dx: 0, dy: -third).docked(in: wide))
+        XCTAssertFalse(limit.insetBy(dx: third, dy: 0).docked(in: wide))
+        XCTAssertFalse(limit.insetBy(dx: 0, dy: third).docked(in: wide))
+        XCTAssertTrue(CGRect(x: 0, y: 140, width: 800, height: 260).docked(in: wide))
+        XCTAssertFalse(CGRect(x: 0, y: 139, width: 800, height: 261).docked(in: wide))
+        let tall = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let portrait = CGRect(x: 20, y: 640, width: 360, height: 160)
+        XCTAssertTrue(portrait.docked(in: tall))
+        XCTAssertFalse(portrait.insetBy(dx: third, dy: 0).docked(in: tall))
+        XCTAssertFalse(portrait.insetBy(dx: 0, dy: third).docked(in: tall))
+        XCTAssertFalse(inset.docked(in: .null))
+        for refused in [CGRect.zero, .infinite, .null, CGRect(x: CGFloat.nan, y: 0, width: 800, height: 120),
+                        CGRect(x: 0, y: 280, width: CGFloat.infinity, height: 120),
+                        CGRect(x: 0, y: 400, width: 800, height: -120),
+                        CGRect(x: 200, y: 120, width: 400, height: 180),
+                        CGRect(x: 0, y: 399, width: 800, height: 1),
+                        CGRect(x: -1, y: 280, width: 800, height: 120),
+                        limit.offsetBy(dx: 0, dy: 9)] {
+            XCTAssertFalse(refused.docked(in: wide))
+        }
         XCTAssertTrue(clip.encloses(edge))
         XCTAssertTrue(edge.targetSized)
         XCTAssertFalse(clip.encloses(edge.offsetBy(dx: 0, dy: third)))
@@ -606,22 +761,27 @@ final class PairingTests: XCTestCase {
 
     @MainActor private func settled(_ app: XCUIApplication, _ scroll: XCUIElement, _ field: XCUIElement,
                                      step: Int) -> Layout? {
-        var last: Layout?
+        var accepted: Layout?
+        var diagnostic: Layout?
         let ready = stable {
+            accepted = nil
             guard app.state == .runningForeground, self.traits(app, "dark-large-compact").exists,
                   app.tabBars.count == 1, app.navigationBars.count == 1, app.keyboards.count == 1,
                   app.tabBars.buttons["Private PM"].isSelected, app.scrollViews.matching(identifier: "pm-page").count == 1,
                   scroll.exists, field.exists else { return nil }
             let sample = Layout(app: app.frame, page: scroll.frame, field: field.frame, keys: app.keyboards.element.frame,
                                 tab: app.tabBars.element.frame, nav: app.navigationBars.element.frame)
-            last = sample
+            if [sample.app, sample.page, sample.field, sample.keys, sample.tab, sample.nav].allSatisfy(\.usable) {
+                diagnostic = sample
+            }
             guard sample.consistent, sample.viewport.encloses(sample.field), field.isHittable,
                   step == 1 ? field.value as? String == "Test" : field.isEnabled && sample.field.targetSized
             else { return nil }
+            accepted = sample
             return [sample.app, sample.page, sample.field, sample.keys, sample.nav, sample.tab]
         }
-        last?.report(step)
-        return ready ? last : nil
+        diagnostic?.report(step)
+        return ready ? accepted : nil
     }
 
     @MainActor private func waitForWarning(_ error: XCUIElement, in app: XCUIApplication, attempt: Int) {

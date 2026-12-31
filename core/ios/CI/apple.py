@@ -48,21 +48,15 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "1d5d511b7b3dddf6eb98cfe19af611d40e8fb0a5"
-PARENT_MANIFEST = "0c4677bd76cc3484be8cacdf65b6133a0e7492f232a296aeff9bed5afb8669ce"
+PARENT = "8b0ebce51b0b0646122ab26db3936c0c4425e4b3"
+PARENT_MANIFEST = "45a6f21421468a2495577b8a0e1285556572f57d73537c07ac13f8fb52d5727c"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "038fce74335dddeb0a4337196d2c51a2f7356f6aaf2b7cba6462bca815a002ef",
-    "core/ios/CI/apple.py": "d54acce0710144ec48bbb1b65d12857bf485dd3023b4e862fdca83893e243f3d",
-    "core/ios/Roomwork/Design.swift": "b05d2e3866dbedc4ababe294ba79194a0e9c223702a908c485cf2c9f630e5a6a",
-    "core/ios/Roomwork/Handoff.swift": "787b00e1b2fea411aea938c1e3e07487a921be62988cf08910e52b711e0bcb43",
-    "core/ios/Roomwork/ProposalView.swift": "adf5bda19093a03d82f3034474821bbed1620e80e5054532563223258ae1bb97",
-    "core/ios/Roomwork/RoomworkApp.swift": "c9f2859d40c4cb2c895b13a52f157c2e56fe50fa8cf552f530dd37789e85d9dc",
-    "core/ios/Roomwork/Work.swift": "2cd3635238917bfe6ac5b95217daaeb7e39c05cf3d018a353c5dba02dfdac03e",
-    "core/ios/RoomworkTests/RecoveryTests.swift": "cc07060e152ee0bbf674f8f4257b57ec00d7af5585507f73690f328ce80bdae6",
-    "core/ios/RoomworkUITests/PairingTests.swift": "14450eb8b4323ff3e2f427ea539046aefc60c7260223bd70939418795438fb94",
+    ".github/workflows/roomwork-ios.yml": "85cef0c45ca6af77b4d322d9e06d5eaba88905b48a5ba63bbfff497dc9e19fe1",
+    "core/ios/CI/apple.py": "87582e86f923417b26d6d9672793cac01ec76eeabd8916fadccf2d793b38bc76",
+    "core/ios/RoomworkUITests/PairingTests.swift": "728b2bbc06a386531e820f60645878b1d944c5fad7e9f30a30d1463ec0045162",
 }
-SLOT_SHA256 = "fe523c7f25478f5b288aca2f4e6a097a4ada583bcc2f4f092df85b3bd167f958"
+SLOT_SHA256 = "68879d1074424d72fa9f5eccc9ba58eeda62cf74b30e87eab5edf17d0c6ee61d"
 
 
 TEXT_SIGNALS = {
@@ -581,6 +575,8 @@ def run_xcode(work, name, command, deadline, expected=()):
             for step, rects in markers.rectangles.items():
                 if rects is not None:
                     evidence(UI, "stream", "", index=6, step=step, rects=rects)
+            for ordinal, refusal in markers.captures.items():
+                evidence(UI, "stream", "", capture=[ordinal, *refusal])
         if markers and markers.records:
             evidence(name, "stream", "", markers=markers.records)
     if run.returncode:
@@ -640,7 +636,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "20",
+        "GITHUB_RUN_NUMBER": "21",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1229,23 +1225,50 @@ def snapshot(text, index):
     return None
 
 
+# Match PairingTests.CaptureStage and CaptureGuard. Stages 2 and 3 share owned().
+OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(8, 21)})
+CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
+
+
 class MarkerStream:
     # One target invocation. Preserve init boundaries, even if the tail rolls over.
     def __init__(self, target):
         self.target = target
         self.records = []
         self.rectangles = {}
+        self.captures = {}
+        self.seen = set()
+        self.capture_count = 0
         self.pending = b""
 
     def feed(self, block):
-        if len(self.records) >= 48:
+        if self.target != UI and len(self.records) >= 48:
             return
         lines = (self.pending + block).split(b"\n")
         self.pending = lines.pop()[:513]
         for raw in lines:
             if len(raw) > 512 or b"RW" not in raw:
                 continue
-            line = raw.decode(errors="replace").rstrip("\r")
+            line = raw.decode(errors="replace").removesuffix("\r")
+            if self.target == UI and "RWCAP:" in line:
+                if (
+                    self.capture_count <= 9
+                    and line.count("RWCAP:") == 1
+                    and re.fullmatch(LOG_PREFIX + r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line)
+                ):
+                    ordinal, stage, reason = map(int, line.partition("RWCAP:")[2].split(":"))
+                    if reason in CAPTURE_CODES[stage]:
+                        self.capture_count += 1
+                        if self.capture_count > 9:
+                            self.captures.clear()
+                        elif ordinal in self.seen:
+                            self.captures.pop(ordinal, None)
+                        else:
+                            self.seen.add(ordinal)
+                            self.captures[ordinal] = [stage, reason]
+                continue
+            if len(self.records) >= 48:
+                continue
             if self.target == HOSTED:
                 stage = line.rpartition("RWAPP:")[2]
                 if stage in APP_STAGES and re.fullmatch(LOG_PREFIX + r"RWAPP:[a-z-]+", line):
@@ -1259,7 +1282,7 @@ class MarkerStream:
                 index = int(line.partition("RWUI:")[2][0])
                 if data := snapshot(line, index):
                     self.records.append([index, *data])
-            if len(self.records) >= 48:
+            if self.target != UI and len(self.records) >= 48:
                 break
 
 
@@ -2085,6 +2108,63 @@ SCREENS = {
 
 
 FRAME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~+=/-]{1,255}")
+FRAME_REASONS = frozenset(
+    {
+        "frame-action",
+        "frame-activities",
+        "frame-alias",
+        "frame-attachments",
+        "frame-case",
+        "frame-chunk",
+        "frame-copy",
+        "frame-count",
+        "frame-crc",
+        "frame-deadline",
+        "frame-deflate",
+        "frame-destination",
+        "frame-device",
+        "frame-end",
+        "frame-existing",
+        "frame-export",
+        "frame-extent",
+        "frame-extra",
+        "frame-filter",
+        "frame-format",
+        "frame-header",
+        "frame-id",
+        "frame-incomplete",
+        "frame-invocation",
+        "frame-missing",
+        "frame-name",
+        "frame-orphan",
+        "frame-owner",
+        "frame-path",
+        "frame-pixels",
+        "frame-plan",
+        "frame-provenance",
+        "frame-reference",
+        "frame-result",
+        "frame-run",
+        "frame-scope",
+        "frame-selection",
+        "frame-size",
+        "frame-suite",
+        "frame-summary",
+        "frame-target",
+        "frame-tree",
+        "frame-type",
+        "frame-read",
+        "frame-timeout",
+    }
+)
+
+
+def frame_reason(error, fallback):
+    if type(error) is ResultError and len(error.args) == 1:
+        code = error.args[0]
+        if type(code) is str and code in FRAME_REASONS:
+            return code
+    return fallback
 
 
 def objects(doc):
@@ -2181,7 +2261,7 @@ def frame_claims(plan, identified):
                 scoped.add(id(row))
     counts = Counter()
     claims = defaultdict(list)
-    incomplete = False
+    issues = set()
     for node in nodes:
         if kind(node) == "ActionTestPlanRunSummary" or "testableSummaries" in node:
             check(node is run, "frame-run")
@@ -2196,16 +2276,19 @@ def frame_claims(plan, identified):
         ref = frame_ref(node, "summaryRef")
         if ref:
             claims[ref].append(method if valid else None)
-        if not valid or not ref or method not in identified or counts[method] != 1:
-            incomplete = True
+        if not ref:
+            issues.add("frame-reference")
+        if not valid or method not in identified or counts[method] != 1:
+            issues.add("frame-owner")
     check(len(claims) <= 9, "frame-count")
     owners = {}
     for ref, methods in claims.items():
         method = methods[0]
         unique = len(methods) == 1 and counts[method] == 1 and method in identified
         owners[ref] = method if unique else None
-        incomplete |= not unique
-    return owners, incomplete
+        if not unique:
+            issues.add("frame-owner")
+    return owners, issues
 
 
 def activity_attachments(summary):
@@ -2227,12 +2310,13 @@ def frame_selection(owners, get, plan_id):
     names = Counter()
     payloads = Counter()
     candidates = []
-    incomplete = False
+    issues = set()
+    refused = {}
     for ref, owner in owners.items():
         summary = get("--id", ref)
         check(kind(summary) == "ActionTestSummary", "frame-summary")
         if owner is None or frame_method(summary) != (owner, True):
-            incomplete = True
+            issues.add("frame-summary")
             owner = None
         nodes = list(objects(summary))
         scoped = {id(item) for item in activity_attachments(summary)}
@@ -2248,21 +2332,23 @@ def frame_selection(owners, get, plan_id):
             if isinstance(name, str) and name in SCREENS:
                 names[name] += 1
             if not payload or kind(node) != "ActionTestAttachment" or not isinstance(name, str):
-                incomplete = True
+                issues.add("frame-attachments")
+                if isinstance(name, str) and name in SCREENS:
+                    refused[name] = "frame-attachments"
             elif name in SCREENS:
                 candidates.append((name, payload, owner if id(node) in scoped else None, node))
             elif name != "Automatic" and not name.startswith("Screenshot"):
-                incomplete = True
+                issues.add("frame-name")
     chosen = {}
     for name, payload, owner, item in candidates:
         if names[name] != 1 or payloads[payload] != 1 or payload in owners or payload == plan_id:
-            incomplete = True
+            refused[name] = "frame-alias"
             continue
         try:
             chosen.update(frame_ids([item], owner))
-        except (KeyError, TypeError, ResultError):
-            incomplete = True
-    return chosen, incomplete
+        except (KeyError, TypeError, ResultError) as error:
+            refused[name] = frame_reason(error, "frame-type")
+    return chosen, issues, refused
 
 
 def frame_ids(items, method):
@@ -2359,6 +2445,7 @@ def screens(work):
     # This phase runs even after validation failed. Re-establish identity from the
     # same bundle without requiring a passing test verdict or trusting display names.
     errors = (KeyError, TypeError, AttributeError, ValueError, DiagnosticFailure, OSError)
+    phase = "frame-destination"
     try:
         # Both records are written before boot confirmation and retained through shutdown.
         path = work / "destination"
@@ -2374,20 +2461,29 @@ def screens(work):
         phone = path.read_text()
         check(pending.read_text() == phone, "frame-destination")
         check(re.fullmatch(r"[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}", phone), "frame-destination")
+        phase = "frame-device"
         devices = get("test-results", "summary")["devicesAndConfigurations"]
         check(type(devices) is list and len(devices) == 1 and devices[0]["device"]["deviceId"] == phone, "frame-device")
+        phase = "frame-tree"
         tree = get("test-results", "tests")
         check(tree["devices"], "frame-device")
         expected = required_tests()[UI]
         found, _, _, _, unsupported, bundles, empty, _ = tree_evidence(tree, phone, UI, expected)
         check(bundles and not empty and not unsupported, "frame-tree")
+        phase = "frame-action"
         plan_id = frame_action(get(), phone)
-        owners, incomplete = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found})
+        phase = "frame-plan"
+        owners, issues = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found})
         check(plan_id not in owners, "frame-plan")
-        chosen, invalid = frame_selection(owners, get, plan_id)
-        incomplete |= invalid
-    except (*errors, IndexError, RecursionError, OverflowError):
+        phase = "frame-summary"
+        chosen, invalid, refused = frame_selection(owners, get, plan_id)
+        issues.update(invalid)
+    except (*errors, IndexError, RecursionError, OverflowError) as error:
+        reason = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
+        print(f"Synthetic selector reason={reason}", flush=True)
         raise ResultError("frame-provenance") from None
+    for issue in sorted(issues):
+        print(f"Synthetic selector reason={issue}", flush=True)
     remaining = 20 * 1024 * 1024
     images = {}
     attempted = set()
@@ -2395,6 +2491,7 @@ def screens(work):
         path = raw / (name + ".png")
         check(not path.exists() and not path.is_symlink(), "frame-existing")
         attempted.add(path.name)
+        phase = "frame-export"
         try:
             capture(
                 "xcrun",
@@ -2412,27 +2509,38 @@ def screens(work):
                 str(path),
                 timeout=5,
             )
+            phase = "frame-read"
             images[path.name] = frame_bytes(path, remaining)
-        except errors:
-            incomplete = True
+        except errors as error:
+            refused[name] = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
             continue
         remaining -= len(images[path.name])
+    for ordinal, name in enumerate(SCREENS, 1):
+        if name + ".png" not in images:
+            reason = refused.get(name, "frame-missing")
+            print(f"Synthetic rejected ordinal={ordinal} reason={reason}", flush=True)
     print(f"Synthetic validated={len(images)} missing={len(SCREENS) - len(images)}", flush=True)
     check({p.name for p in raw.iterdir()} <= attempted, "frame-extra")
     check(images, "frame-selection")
     stage = work / "screens"
     stage.mkdir()
     for filename, data in images.items():
-        with (stage / filename).open("xb") as f:
-            f.write(data)
-        check(frame_bytes(stage / filename, len(data)) == data, "frame-copy")
+        try:
+            with (stage / filename).open("xb") as f:
+                f.write(data)
+            check(frame_bytes(stage / filename, len(data)) == data, "frame-copy")
+        except errors as error:
+            ordinal = tuple(SCREENS).index(Path(filename).stem) + 1
+            reason = frame_reason(error, "frame-copy")
+            print(f"Synthetic readback ordinal={ordinal} reason={reason}", flush=True)
+            raise
         print(f"Synthetic frame {filename} sha256={sha256(data).hexdigest()}", flush=True)
     check({p.name for p in stage.iterdir()} == images.keys(), "frame-extra")
     check(capture_end is None or time.monotonic() < capture_end, "frame-deadline")
     # Only this final readback authorizes upload. The evidence verdict stays independent.
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         output.write("validated=true\n")
-    check(not incomplete and len(images) == len(SCREENS), "frame-incomplete")
+    check(not issues and not refused and len(images) == len(SCREENS), "frame-incomplete")
 
 
 def main(phase, work):
@@ -2481,6 +2589,8 @@ def valid_exit(code):
 
 def failure_outcome(error):
     fallback = "Diagnostic command failed. See fixed phase outcomes."
+    if reason := frame_reason(error, None):
+        return f"Diagnostic failure reason={reason}"
     if type(error) not in (DiagnosticFailure, HostedAddition, CommandTimeout):
         return fallback
     fields = vars(error)
