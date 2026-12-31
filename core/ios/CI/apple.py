@@ -50,15 +50,15 @@ TARGETS = (HOSTED, UI)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a"
-PARENT_MANIFEST = "69fc37084d53d501106c48459af183184c5696896d4907a1a5007dae1d5b584b"
+PARENT = "92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f"
+PARENT_MANIFEST = "f9122fcae33c1c9920977ae7301ff92de0ed7859c6bcc3e13724433e75230fac"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "5b3e613f113ee549612d358644935437522c2aea4421fa22c320cb85e1a7bf8a",
-    "core/ios/CI/apple.py": "9fe21c4a62c47b11214a8af5f4cb23faa097f59960cec66f74c095e194398cec",
-    "core/ios/RoomworkUITests/PairingTests.swift": "b0943271bebb6ab7266f3d1b4700a16c48708c248b42cf979201e67cafece5c9",
+    ".github/workflows/roomwork-ios.yml": "6a4b79d22945e8da913aa09615f85187f9620f10aa0d5fabafee7235170c6c40",
+    "core/ios/CI/apple.py": "5bfb2228db8afb9c24c0a85be09cf7d0a1f9a5abce8c086ab6671bb180384d25",
+    "core/ios/RoomworkUITests/PairingTests.swift": "cf943770dce80c2716e501ced86f81fd915e89463f987e65bbc25509c240fac8",
 }
-SLOT_SHA256 = "8ec3ad3264a12e4a55b7f5a301d57f04e75857deb765edfa0dbffdf46c0635b1"
+SLOT_SHA256 = "3d089ce15a536d038de50c28729ba6c9115c11251b4a827a03ddf277cb854da4"
 
 
 TEXT_SIGNALS = {
@@ -596,6 +596,11 @@ def run_xcode(work, name, command, deadline, expected=()):
                 detail = markers.keyboards.get(ordinal)
                 if detail and detail[:2] == refusal:
                     evidence(UI, "stream", "", keyboard=[ordinal, *detail])
+                    node = markers.nodes.get(ordinal)
+                    if node and node[0] == refusal[0] and refusal[1] in WALK_CODES:
+                        evidence(UI, "stream", "", node=[ordinal, *node])
+            for index, row in markers.reveals.items():
+                evidence(UI, "stream", "", index=index, reveal=row)
             for index, timing in markers.timings.items():
                 evidence(UI, "stream", "", index=index, timing=timing)
         if markers and markers.records:
@@ -657,7 +662,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "23",
+        "GITHUB_RUN_NUMBER": "24",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -680,7 +685,7 @@ def reviewed_slot():
     sha = os.environ.get("GITHUB_SHA", "")
     return (
         bool(re.fullmatch("[a-f0-9]{40}", sha))
-        and sha not in (PARENT, "9ee727fb3ff48761533d57c3bdd6da20baa3f2a5", "0" * 40)
+        and sha not in (PARENT, "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a", "0" * 40)
         and sha == os.environ.get("GITHUB_WORKFLOW_SHA")
         and all(os.environ.get(key) == value for key, value in expected.items())
     )
@@ -1003,7 +1008,27 @@ def case_identifiers(target, key):
     return key, target + "/" + key, target + "." + key
 
 
-ROW_IDENTITY = ("targetName", "testIdentifierString", "testIdentifier", "nodeIdentifier")
+ROW_IDENTITY = (
+    "targetName",
+    "testIdentifierString",
+    "testIdentifier",
+    "nodeIdentifier",
+    "testName",
+    "testIdentifierURL",
+)
+
+
+def check_display(value, others):
+    # Xcode may show a case in many forms, so a display field proves nothing. It must only not name another case. Whole
+    # words are compared, at each of at most three levels of percent escapes. A longer word is not the name in it.
+    check(type(value) is str and len(value) <= 2048, "identifier")
+    for _ in range(4):
+        check(others.isdisjoint(re.findall(r"\w+", value, re.ASCII)), "identifier")
+        plain = re.sub("%([0-9A-Fa-f]{2})", lambda match: chr(int(match[1], 16)), value)
+        if plain == value:
+            return
+        value = plain
+    raise ResultError("identifier")
 
 
 def summary_passed(summary, phone, count, *, expected=(), target=None, verified=None):
@@ -1034,6 +1059,8 @@ def summary_passed(summary, phone, count, *, expected=(), target=None, verified=
         for record in (summary, config):
             check(record.get("targetName", target) == target, "target")
         rows = defaultdict(list)
+        # Every target, class and method of both bundles.
+        names = {name for owner, keys in required_tests().items() for name in (owner, *"/".join(keys).split("/"))}
         for failure in failures:
             label = failure["testIdentifierString"]
             check(type(label) is str and type(failure["failureText"]) is str and failure["failureText"], "failures")
@@ -1050,6 +1077,9 @@ def summary_passed(summary, phone, count, *, expected=(), target=None, verified=
                     check(value >= 0, "identifier")
                 else:
                     check(type(value) is str and value.removesuffix("()") in aliases, "identifier")
+            others = names - {target, *expected[index - 1].split("/")}
+            for key in ("testName", "testIdentifierURL"):
+                check_display(failure.get(key, ""), others)
             rows[index].append(failure)
         if len(failures) > len(rows):
             print(f"Failure rows={len(failures)} cases={len(rows)}", flush=True)
@@ -1168,6 +1198,21 @@ def tree_evidence(tree, phone, target, expected):
     return found, bad, failures, hints, unsupported, bundles, empty, parents_passed
 
 
+def failure_multiplicity(rows, bad):
+    # Both reads describe the same executions. J23 gave one summary row for every failed case, though one of those
+    # cases held two messages. Xcode may also give a row for each message. It may not do both in one result, and
+    # neither side may repeat a message, leave one out or name another case.
+    messages = {index: [message["name"] for message in children(node)] for index, node in bad.items()}
+    counts = [
+        [index, min(rows.get(index, 0), 999), len(messages.get(index, []))] for index in sorted({*rows, *messages})
+    ]
+    print("Failure multiplicity=" + json.dumps(counts[:16], separators=(",", ":")), flush=True)
+    check(all(len(set(names)) == len(names) for names in messages.values()), "failure-rows")
+    one_row_each = all(count == 1 for count in rows.values())
+    check(one_row_each or all(count == len(messages.get(index, [])) for index, count in rows.items()), "failure-rows")
+    check(rows.keys() == messages.keys(), "case-outcome")
+
+
 def tree_passed(tree, phone, target, expected, *, verified=None):
     found, bad, failures, hints, unsupported, bundles, empty, parents_passed = tree_evidence(
         tree, phone, target, expected
@@ -1198,10 +1243,8 @@ def tree_passed(tree, phone, target, expected, *, verified=None):
             return aggregate == "Failed"
 
         check(failed_node(tree["testNodes"][0]), "parent-outcome")
-        # Several rows are several assertions only if the one node of that case holds as many different messages.
-        for index, rows in verified.get("summary", {}).items():
-            messages = [message["name"] for message in children(bad.get(index, {}))]
-            check(rows == 1 or rows == len(messages) == len(set(messages)), "failure-rows")
+        if "summary" in verified:
+            failure_multiplicity(verified["summary"], bad)
     else:
         check(not bad, "case-outcome")
         check(not failures, "failure-message")
@@ -1324,6 +1367,7 @@ def snapshot(text, index):
 OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 45)})
 CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
 KEYBOARD_CODES = range(35, 43)
+WALK_CODES = (11, 15)
 
 
 COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
@@ -1341,6 +1385,32 @@ def send_failure(line):
     return [int(reason), int(swipes), *map(int, flags), *values]
 
 
+def keyboard_node(line):
+    # Which rule of the keyboard walk refused which kind of node. Counts and attribute bits only, never a value.
+    count = r"(?:0|[1-9][0-9]{0,2})"
+    if not re.fullmatch(rf"RWNODE:[79]:[23]:(?:[1-9]|1[0-7]):[0-9](?::{count}){{5}}:[01]{{8}}", line):
+        return None
+    *numbers, bits = line.split(":")[1:]
+    return [*map(int, numbers), *map(int, bits)]
+
+
+def reveal_failure(line):
+    # The last state of an ordinary reveal. Three vertical pairs, each whole or absent, then the page's crowd and time.
+    count = r"(?:0|[1-9][0-9]{0,2})"
+    if not re.fullmatch(
+        r"RWROW:[1-9]:[1-9][0-9]{0,3}:(?:[1-9]|1[0-9]|2[0-3]):[0-6]:[0-2]:(?:[1-9]|1[01]):[01]{5}:"
+        rf"(?:{COORDINATE},){{6}}{count},{count},(?:0|[1-9][0-9]{{0,4}})",
+        line,
+    ):
+        return None
+    *numbers, bits, tail = line.split(":")[1:]
+    values = list(map(int, tail.split(",")))
+    for low, high in (values[:2], values[2:4], values[4:6]):
+        if not (low == high == -4097 or -4096 <= low <= high <= 4096):
+            return None
+    return [*map(int, numbers), *map(int, bits), *values]
+
+
 class MarkerStream:
     # One target invocation. Preserve init boundaries, even if the tail rolls over.
     def __init__(self, target):
@@ -1352,6 +1422,8 @@ class MarkerStream:
         self.seen_send = False
         self.seen = set()
         self.keyboards = {}
+        self.nodes = {}
+        self.reveals = {}
         self.timings = {}
         self.counts = Counter()
         self.pending = b""
@@ -1379,10 +1451,12 @@ class MarkerStream:
             line = raw.decode(errors="replace").removesuffix("\r")
             if self.target == UI:
                 prefix = PREFIX.match(line)
-                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|TIME):[0-9]", prefix[0]):
+                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|NODE|ROW|TIME):[0-9]", prefix[0]):
                     continue
                 line = line[prefix.end() :]
-                if line.startswith(("RWKEY:", "RWTIME:")) and not NUMERIC_PREFIX.fullmatch(prefix[0]):
+                if line.startswith(("RWKEY:", "RWNODE:", "RWROW:", "RWTIME:")) and not NUMERIC_PREFIX.fullmatch(
+                    prefix[0]
+                ):
                     continue
             if self.target == UI and line.startswith("RWSEND:"):
                 if data := send_failure(line):
@@ -1401,6 +1475,14 @@ class MarkerStream:
                     coords = list(map(int, values.split(",")))
                     if all(-4097 <= n <= 4096 for n in coords):
                         self.record("key", self.keyboards, int(ordinal), [int(stage), int(reason), *coords], 2)
+                continue
+            if self.target == UI and line.startswith("RWNODE:"):
+                if data := keyboard_node(line):
+                    self.record("node", self.nodes, data[0], data[1:], 2)
+                continue
+            if self.target == UI and line.startswith("RWROW:"):
+                if data := reveal_failure(line):
+                    self.record("reveal", self.reveals, data[0], data[1:], 9)
                 continue
             if self.target == UI and line.startswith("RWTIME:"):
                 if re.fullmatch(r"RWTIME:[1-9](?::(?:0|[1-9][0-9]{0,6})){3}", line):
@@ -2256,6 +2338,7 @@ FRAME_REASONS = frozenset(
         "frame-attachments",
         "frame-case",
         "frame-chunk",
+        "frame-color",
         "frame-copy",
         "frame-count",
         "frame-crc",
@@ -2271,11 +2354,15 @@ FRAME_REASONS = frozenset(
         "frame-filter",
         "frame-format",
         "frame-header",
+        "frame-iccp",
         "frame-id",
+        "frame-idot",
         "frame-incomplete",
         "frame-invocation",
+        "frame-metadata",
         "frame-missing",
         "frame-name",
+        "frame-order",
         "frame-orphan",
         "frame-owner",
         "frame-path",
@@ -2283,6 +2370,7 @@ FRAME_REASONS = frozenset(
         "frame-plan",
         "frame-provenance",
         "frame-reference",
+        "frame-reserved",
         "frame-result",
         "frame-run",
         "frame-scope",
@@ -2527,6 +2615,7 @@ def frame_selection(owners, get, plan_id, references=()):
     reserved = {plan_id, *owners, *references}
     names = Counter()
     payloads = Counter()
+    unrelated = Counter()
     candidates = []
     issues = set()
     refused = {}
@@ -2577,7 +2666,14 @@ def frame_selection(owners, get, plan_id, references=()):
                 value = uti.get("_value") if isinstance(uti, dict) else None
                 if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", value):
                     issues.add("frame-attachments")
-    aliases = {key for key, count in payloads.items() if count > 1 or key in reserved}
+                elif owner and id(node) in scoped:
+                    unrelated[payload] += 1
+    # The store may keep equal system attachments once. That is harmless only when every claim to the payload is a
+    # proven unrelated attachment. One named, malformed or unscoped claim, or any other use of the id, is a conflict.
+    taken = payloads.keys() & reserved
+    aliases = taken | {key for key, count in payloads.items() if count > 1 and unrelated[key] != count}
+    if taken:
+        issues.add("frame-reserved")
     if aliases or any(count > 1 for count in names.values()):
         issues.add("frame-alias")
     chosen = {}
@@ -2605,6 +2701,15 @@ def frame_ids(items, method):
         check(FRAME_ID.fullmatch(payload), "frame-id")
         selected[name] = payload
     return selected
+
+
+# Chunks that are refused by kind. The report says which group, never the bytes of the tag or its body.
+CHUNK_REASONS = {
+    b"iDOT": "frame-idot",
+    b"iCCP": "frame-iccp",
+    **dict.fromkeys((b"PLTE", b"tRNS", b"sBIT", b"bKGD", b"hIST", b"sPLT", b"mDCV", b"cLLI"), "frame-color"),
+    **dict.fromkeys((b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"), "frame-metadata"),
+}
 
 
 def frame_bytes(path, remaining):
@@ -2655,7 +2760,9 @@ def frame_bytes(path, remaining):
         elif kind == b"IEND":
             check(end == len(data) and not body, "frame-end")
         else:
-            check(kind not in seen and b"IDAT" not in seen and body in descriptors.get(kind, ()), "frame-chunk")
+            check(kind in descriptors, CHUNK_REASONS.get(kind, "frame-chunk"))
+            check(kind not in seen and b"IDAT" not in seen, "frame-order")
+            check(body in descriptors[kind], "frame-color")
         seen.add(kind)
         offset = end
     stride = 1 + width * (3 if data[25] == 2 else 4)
