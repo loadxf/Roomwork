@@ -4,9 +4,16 @@ import UIKit
 import ImageIO
 
 private extension CGRect {
-    var usable: Bool {
-        !isInfinite && size.width > 0 && size.height > 0 &&
+    var finiteBounds: Bool {
+        !isInfinite && size.width >= 0 && size.height >= 0 &&
             minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite
+    }
+
+    var usable: Bool { finiteBounds && width > 0 && height > 0 }
+
+    func sameBounds(_ other: CGRect) -> Bool {
+        finiteBounds && other.finiteBounds && abs(minX - other.minX) <= 1e-8 && abs(minY - other.minY) <= 1e-8
+            && abs(width - other.width) <= 1e-8 && abs(height - other.height) <= 1e-8
     }
 
     // 1e-8 pt covers subtraction and re-addition at @3x without admitting a physical pixel.
@@ -45,14 +52,146 @@ private extension CGRect {
     }
 }
 
-private enum RevealStep {
-    case ready, up, down, exhausted
+// The admitted simulator is an iPhone 17. The test runner has its own screen.
+private enum Panel {
+    static let scale: CGFloat = 3
 
-    static func next(frame: CGRect?, viewport: CGRect, hittable: Bool, swipes: Int) -> Self {
-        if hittable { return .ready }
-        guard swipes < 4, !viewport.isEmpty else { return .exhausted }
-        guard let frame, !frame.isEmpty else { return .up }
-        return frame.midY < viewport.midY ? .down : .up
+    static func size(wide: Bool) -> CGSize {
+        wide ? CGSize(width: 874, height: 402) : CGSize(width: 402, height: 874)
+    }
+
+    static func accepts(_ frame: CGRect, wide: Bool, pixels: CGSize) -> Bool {
+        frame.usable && frame.origin == .zero && frame.size == size(wide: wide)
+            && pixels.width == frame.width * scale && pixels.height == frame.height * scale
+    }
+}
+
+private enum RevealStep {
+    case ready, waitForHit, up, down, missing, invalid, oversized, horizontal, tooSmall, exhausted, stalled
+
+    static func next(frame: CGRect?, viewport: CGRect, hittable: Bool, swipes: Int,
+                     previous: (CGRect, CGRect)? = nil, sending: Bool = false, fallback: Bool = false) -> Self {
+        guard viewport.usable else { return .invalid }
+        guard let frame else { return .missing }
+        guard frame.finiteBounds, frame.width > 0 else { return .invalid }
+        guard frame.width <= viewport.width + 1e-8, frame.height <= viewport.height + 1e-8 else { return .oversized }
+        guard frame.minX >= viewport.minX - 1e-8, frame.maxX <= viewport.maxX + 1e-8 else { return .horizontal }
+        if !sending && frame.height == 0 && frame.minY > viewport.minY + 1e-8
+            && frame.maxY < viewport.maxY - 1e-8 { return .invalid }
+        // AX can expose only the sliver at a clip edge. Discover vertically,
+        // but never authorize an undersized Send, even if the sliver hits.
+        let cropped = sending && !frame.targetSized
+        if cropped && (frame.width + 1e-8 < 44 ||
+                       (frame.minY > viewport.minY + 1e-8 && frame.maxY < viewport.maxY - 1e-8)) {
+            return .tooSmall
+        }
+        let inside = viewport.encloses(frame) && !cropped
+        if inside && (hittable || !fallback || sending) { return hittable ? .ready : .waitForHit }
+        guard swipes < 4 else { return .exhausted }
+        if let previous, previous.0.sameBounds(frame), previous.1.matches(viewport) { return .stalled }
+        if inside { return frame.minY - viewport.minY < viewport.maxY - frame.maxY ? .down : .up }
+        return frame.minY <= viewport.minY + 1e-8 ? .down : .up
+    }
+}
+
+private struct RevealPoll {
+    struct Sample {
+        let scroll, window, viewport: CGRect
+        let target: CGRect?
+        let hittable: Bool
+        let step: RevealStep
+
+        func matches(_ other: Self) -> Bool {
+            guard scroll.matches(other.scroll), window.matches(other.window), viewport.matches(other.viewport),
+                  hittable == other.hittable, step == other.step else { return false }
+            switch (target, other.target) {
+            case (nil, nil): return true
+            case let (a?, b?): return a.sameBounds(b)
+            default: return false
+            }
+        }
+    }
+
+    private var baseline: Sample?
+    private var since = Duration.zero
+    private(set) var covered = false
+
+    mutating func observe(_ sample: Sample, afterDrag: Bool, elapsed: Duration) -> Bool {
+        if sample.step == .invalid {
+            baseline = nil
+            covered = false
+            return false
+        }
+        let unchanged = baseline?.matches(sample) == true
+        // A late AX read can invalidate a settled hit wait, never finish one.
+        if elapsed > .seconds(2) {
+            covered = covered && unchanged
+            return false
+        }
+        covered = false
+        if !afterDrag && sample.step != .waitForHit { return true }
+        guard unchanged else {
+            baseline = sample
+            since = elapsed
+            return false
+        }
+        guard elapsed - since >= .milliseconds(225) else { return false }
+        covered = sample.step == .waitForHit
+        return !covered
+    }
+}
+
+private struct DragTrack {
+    let x, top, bottom: CGFloat
+
+    static func padded(_ field: CGRect) -> CGRect {
+        field.insetBy(dx: -10, dy: -max(10, (44 - field.height) / 2))
+    }
+
+    static func make(scroll: CGRect, viewport: CGRect, window: CGRect,
+                     editor: CGRect?, controls: [CGRect], covered: RevealStep? = nil) -> Self? {
+        guard scroll.encloses(viewport), window.encloses(viewport), window.width > 48, window.height > 48,
+              controls.allSatisfy(\.finiteBounds), editor?.usable != false else { return nil }
+        var area = viewport.intersection(window.insetBy(dx: 24, dy: 24))
+        // The external inset is absent from the scroll snapshot. Only a covered
+        // row uses the opposite half for its drag. Keep the full clip for proof.
+        if let covered {
+            guard covered == .up || covered == .down else { return nil }
+            let half = CGRect(x: viewport.minX, y: covered == .down ? viewport.midY : viewport.minY,
+                              width: viewport.width, height: viewport.height / 2)
+            area = area.intersection(half)
+        }
+        let field = editor.map(padded)
+        if let field {
+            let band = CGRect(x: field.minX - 16, y: viewport.minY, width: field.width + 32, height: viewport.height)
+            area = area.intersection(band)
+        }
+        guard area.targetSized else { return nil }
+        let top = area.minY + 0.18 * area.height
+        let bottom = area.minY + 0.82 * area.height
+        // The composer has 16pt of horizontal padding outside its padded input.
+        // Stay halfway into that strip only where the scroll and clip actually overlap.
+        var lanes = field.map { [$0.maxX + 8, $0.minX - 8] } ?? []
+        lanes += [area.maxX - 4, area.minX + 4, area.midX]
+        let obstructions = controls.filter { $0.usable && $0.intersection(viewport).usable }
+        let blocked = (obstructions + [field].compactMap { $0 }).map { $0.insetBy(dx: -3, dy: -3) }
+        var best: Self?
+        for x in lanes where x > area.minX && x < area.maxX {
+            var start = top
+            let rows = blocked.filter { $0.minX <= x && x <= $0.maxX }.sorted { $0.minY < $1.minY }
+            for row in rows where row.maxY >= top && row.minY <= bottom {
+                let end = min(bottom, row.minY - 1)
+                if end - start >= 32 && end - start > (best.map { $0.bottom - $0.top } ?? 0) {
+                    best = Self(x: x, top: start, bottom: end)
+                }
+                start = max(start, row.maxY + 1)
+            }
+            if bottom - start >= 32 && bottom - start > (best.map { $0.bottom - $0.top } ?? 0) {
+                best = Self(x: x, top: start, bottom: bottom)
+                if start == top { return best }
+            }
+        }
+        return best
     }
 }
 
@@ -142,49 +281,248 @@ final class PairingTests: XCTestCase {
         return app
     }
 
-    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication, scoped: XCUIElement? = nil,
-                                   file: StaticString = #filePath, line: UInt = #line) {
-        if scoped == nil && element.exists && element.isHittable { return }
-        let scroll = scoped ?? app.scrollViews.firstMatch
-        XCTAssertTrue(scroll.waitForExistence(timeout: 5), file: file, line: line)
-        let keyboard = app.keyboards.firstMatch
+    private enum SendFailure: Int {
+        case container = 1, missing = 2, ambiguous = 3, identity = 4, keyboard = 5
+        case invalid = 6, oversized = 7, horizontal = 8, stalled = 9, noTrack = 10
+        case notHittable = 11, exhausted = 12, unsettled = 13, layout = 14
+        case disabled = 15, tooSmall = 16, draft = 17
 
-        for swipes in 0...4 {
-            let present = element.waitForExistence(timeout: 1)
-            let frame = scroll.frame
-            let window = app.frame
-            let keys = keyboard.exists ? keyboard.frame : nil
-            let bar = app.tabBars.firstMatch
-            let nav = app.navigationBars.firstMatch
-            let tab = scoped != nil && bar.exists ? bar.frame : nil
-            let header = scoped != nil && nav.exists ? nav.frame : nil
-            let visible = frame.visible(in: window, nav: header, tab: tab, keys: keys)
+        static func scope(_ count: Int, absent: Self = .missing) -> Self? {
+            count == 1 ? nil : (count == 0 ? absent : .ambiguous)
+        }
 
-            @MainActor func point(_ fraction: CGFloat) -> XCUICoordinate {
-                // XCTest offsets are relative to the entire scroll view, including its obscured area.
-                let x = (visible.midX - frame.minX) / frame.width
-                let y = (visible.minY + fraction * visible.height - frame.minY) / frame.height
-                return scroll.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+        static func motion(first: CGRect, current: CGRect, expected: CGRect, keyboard: CGRect?) -> Self? {
+            guard let keyboard, expected.matches(keyboard) else { return .keyboard }
+            guard current.finiteBounds, current.width > 0 else { return .invalid }
+            guard abs(first.minX - current.minX) <= 1, abs(first.width - current.width) <= 1 else { return .identity }
+            return nil
+        }
+    }
+
+    @MainActor private final class SendProbe {
+        let initial: Layout
+        var swipes = 0
+        var accepted: Layout?
+        var diagnostic: Layout?
+        var first: CGRect?
+        var end: CGRect?
+        var last: Layout?
+        var present = false
+        var hittable = false
+        var enabled = false
+        var keyboard = false
+
+        init(_ initial: Layout) { self.initial = initial }
+
+        func read(_ app: XCUIApplication, _ scroll: XCUIElement, _ send: XCUIElement) -> SendFailure? {
+            accepted = nil
+            last = nil
+            end = nil
+            present = false
+            hittable = false
+            enabled = false
+            keyboard = app.keyboards.count == 1
+            let pages = app.scrollViews.matching(identifier: "pm-page").count
+            if let reason = SendFailure.scope(pages, absent: .container) { return reason }
+            let buttons = scroll.buttons.matching(identifier: "Send to PM")
+            let fields = scroll.descendants(matching: .any).matching(identifier: "composer")
+            let count = buttons.count
+            present = count > 0
+            if let reason = SendFailure.scope(count) { return reason }
+            hittable = send.isHittable
+            enabled = send.isEnabled
+            let target = send.frame
+            end = target
+            if first == nil && target.finiteBounds && target.width > 0 { first = target }
+            guard keyboard else { return .keyboard }
+            guard app.tabBars.count == 1, app.navigationBars.count == 1 else { return .container }
+            let sample = Layout(app: app.frame, page: scroll.frame, field: target, keys: app.keyboards.element.frame,
+                                tab: app.tabBars.element.frame, nav: app.navigationBars.element.frame)
+            if target.finiteBounds && target.width > 0 && sample.containerMeasured { diagnostic = sample }
+            guard target.finiteBounds, target.width > 0 else { return .invalid }
+            guard initial.keys.matches(sample.keys) else { return .keyboard }
+            guard sample.containerConsistent, app.state == .runningForeground, app.tabBars.buttons["Private PM"].isSelected,
+                  app.descendants(matching: .any).matching(identifier: "fixture-traits-dark-large-compact").count == 1
+            else { return .layout }
+            if let reason = SendFailure.scope(fields.count) { return reason }
+            let field = fields.element
+            guard send.label == "Send to PM", send.elementType == .button,
+                  field.identifier == "composer", field.label == "Message PM privately"
+            else { return .identity }
+            guard field.value as? String == "Test" else { return .draft }
+            guard enabled else { return .disabled }
+            last = sample
+            return nil
+        }
+
+        static func emit(_ reason: SendFailure, swipes: Int, flags: [Bool], first: CGRect?, end: CGRect?) {
+            func bounds(_ rect: CGRect?) -> [Int] {
+                guard let rect, rect.finiteBounds, rect.width > 0, abs(rect.minY) <= 4096, abs(rect.maxY) <= 4096 else { return [-4097, -4097] }
+                return [Int(rect.minY.rounded()), Int(rect.maxY.rounded())]
             }
+            let bits = flags.map { $0 ? "1" : "0" }.joined()
+            let values = (bounds(first) + bounds(end)).map { String($0) }.joined(separator: ",")
+            NSLog("%@", "RWSEND:6:\(reason.rawValue):\(swipes):\(bits):" + values)
+        }
 
-            switch RevealStep.next(frame: present ? element.frame : nil, viewport: visible,
-                                   hittable: present && element.isHittable && (scoped == nil || visible.encloses(element.frame)),
-                                   swipes: swipes) {
-            case .ready: return
-            case .up: point(0.72).press(forDuration: 0.05, thenDragTo: point(0.27))
-            case .down: point(0.27).press(forDuration: 0.05, thenDragTo: point(0.72))
-            case .exhausted:
-                XCTAssertTrue(until(timeout: 2) {
-                    guard element.exists && element.isHittable else { return false }
-                    if scoped == nil { return true }
-                    let clip = scroll.frame.visible(in: app.frame, nav: nav.exists ? nav.frame : nil,
-                                                    tab: bar.exists ? bar.frame : nil, keys: keyboard.exists ? keyboard.frame : nil)
-                    return clip.encloses(element.frame)
-                }, file: file, line: line)
-                return
+        func report(_ reason: SendFailure) {
+            Self.emit(reason, swipes: swipes, flags: [present, hittable, enabled, keyboard], first: first, end: end)
+            diagnostic?.report(2)
+        }
+    }
+
+    @MainActor private func track(in scroll: XCUIElement, frame: CGRect, visible: CGRect, window: CGRect,
+                                  editor: CGRect?, covered: RevealStep?) -> DragTrack? {
+        guard scroll.isHittable, let tree = try? scroll.snapshot(), tree.frame.matches(frame) else { return nil }
+        var controls = [CGRect]()
+        var nodes = tree.children
+        while let node = nodes.popLast() {
+            switch node.elementType {
+            case .textField, .textView, .secureTextField, .searchField:
+                let bounds = node.frame
+                guard bounds.finiteBounds else { return nil }
+                if bounds.usable { controls.append(DragTrack.padded(bounds)) }
+            case .button, .link, .switch, .segmentedControl, .slider, .picker:
+                controls.append(node.frame)
+            default:
+                nodes.append(contentsOf: node.children)
             }
         }
-        XCTFail("Unable to reveal the requested control", file: file, line: line)
+        return DragTrack.make(scroll: frame, viewport: visible, window: window, editor: editor, controls: controls, covered: covered)
+    }
+
+    @discardableResult
+    @MainActor private func reveal(_ element: XCUIElement, in app: XCUIApplication, scoped: XCUIElement? = nil,
+                                   probe: SendProbe? = nil, file: StaticString = #filePath, line: UInt = #line) -> Bool {
+        @MainActor func fail(_ reason: SendFailure) -> Bool {
+            if let probe { probe.report(reason) }
+            XCTFail("Unable to reveal the requested control", file: file, line: line)
+            return false
+        }
+
+        let scroll = scoped ?? app.scrollViews.firstMatch
+        if probe == nil && !scroll.waitForExistence(timeout: 5) { return fail(.container) }
+        var previous: (CGRect, CGRect)?
+        var lastDown: Bool?
+        var reversed = false
+        var swipes = 0
+        while true {
+            var frame = CGRect.zero
+            var window = CGRect.zero
+            var visible = CGRect.zero
+            var target: CGRect?
+            var hits = false
+            var step = RevealStep.invalid
+            var refusal: SendFailure?
+            var baseline: Layout?
+            var since = ContinuousClock.now
+            if let probe {
+                probe.swipes = swipes
+                probe.accepted = nil
+            } else {
+                _ = element.waitForExistence(timeout: 1)
+            }
+            var poll = RevealPoll()
+            let started = ContinuousClock.now
+            let settled = until(timeout: 2) {
+                if let probe {
+                    if let reason = probe.read(app, scroll, element) {
+                        refusal = reason
+                        return true
+                    }
+                    guard let sample = probe.last else { refusal = .invalid; return true }
+                    frame = sample.page
+                    window = sample.app
+                    visible = sample.viewport
+                    target = sample.field
+                    hits = probe.hittable
+                } else {
+                    guard scoped == nil ? app.scrollViews.count == 1 : scroll.exists else {
+                        refusal = .container
+                        return true
+                    }
+                    frame = scroll.frame
+                    window = app.frame
+                    let keyCount = app.keyboards.count
+                    let tabCount = app.tabBars.count
+                    let navCount = app.navigationBars.count
+                    guard keyCount <= 1, tabCount <= 1, navCount <= 1 else {
+                        refusal = .ambiguous
+                        return true
+                    }
+                    let keys = keyCount == 1 ? app.keyboards.element.frame : nil
+                    let tab = tabCount == 1 ? app.tabBars.element.frame : nil
+                    let header = navCount == 1 ? app.navigationBars.element.frame : nil
+                    visible = frame.visible(in: window, nav: header, tab: tab, keys: keys)
+                    target = visible.usable && element.exists ? element.frame : nil
+                    hits = target != nil && element.isHittable
+                }
+                step = RevealStep.next(frame: target, viewport: visible, hittable: hits, swipes: swipes,
+                                       previous: previous, sending: probe != nil)
+                guard let probe, let sample = probe.last else {
+                    let current = RevealPoll.Sample(scroll: frame, window: window, viewport: visible,
+                                                    target: target, hittable: hits, step: step)
+                    return poll.observe(current, afterDrag: swipes > 0, elapsed: started.duration(to: ContinuousClock.now))
+                }
+                // A single tick supplies both scope and geometry. Wait out
+                // deceleration before judging a stall, size change or success.
+                if step == .waitForHit { baseline = nil; return false }
+                if swipes == 0 && step != .ready { return true }
+                guard let prior = baseline, prior.matches(sample) else {
+                    baseline = sample
+                    since = ContinuousClock.now
+                    return false
+                }
+                return since.duration(to: ContinuousClock.now) >= .milliseconds(225)
+            }
+            if let refusal { return fail(refusal) }
+            var covered: RevealStep?
+            if !settled {
+                guard step == .waitForHit, probe != nil || poll.covered else { return fail(.unsettled) }
+                // A fixed footer can cover an ordinary row within the scroll's
+                // nominal bounds. Move it inward only after the hit wait expires.
+                step = RevealStep.next(frame: target, viewport: visible, hittable: hits, swipes: swipes,
+                                       previous: previous, sending: probe != nil, fallback: scoped == nil)
+                if scoped == nil && probe == nil { covered = step }
+            }
+            if let probe {
+                guard let first = probe.first, let sample = probe.last else { return fail(.invalid) }
+                if let reason = SendFailure.motion(first: first, current: sample.field,
+                                                   expected: probe.initial.keys, keyboard: sample.keys) {
+                    return fail(reason)
+                }
+                if step == .ready { probe.accepted = sample }
+            }
+            switch step {
+            case .ready: return true
+            case .invalid: return fail(.invalid)
+            case .oversized: return fail(.oversized)
+            case .horizontal: return fail(.horizontal)
+            case .tooSmall: return fail(.tooSmall)
+            case .waitForHit: return fail(.notHittable)
+            case .exhausted: return fail(.exhausted)
+            case .missing:
+                // Lazy rows may not exist in the accessibility tree until scrolled into view.
+                guard probe == nil && swipes < 4 else { return fail(.missing) }
+            case .stalled: return fail(.stalled)
+            case .up, .down: break
+            }
+            let down = step == .down
+            if let lastDown, lastDown != down {
+                guard !reversed else { return fail(.stalled) }
+                reversed = true
+            }
+            lastDown = down
+            guard let lane = track(in: scroll, frame: frame, visible: visible, window: window,
+                                   editor: probe?.initial.field, covered: covered) else { return fail(.noTrack) }
+            @MainActor func point(_ y: CGFloat) -> XCUICoordinate {
+                let offset = CGVector(dx: (lane.x - frame.minX) / frame.width, dy: (y - frame.minY) / frame.height)
+                return scroll.coordinate(withNormalizedOffset: offset)
+            }
+            previous = target.map { ($0, visible) }
+            point(down ? lane.top : lane.bottom).press(forDuration: 0.05, thenDragTo: point(down ? lane.bottom : lane.top))
+            swipes += 1
+        }
     }
 
     @MainActor func testRejectsCleartextBeforeCollectingAnInvitation() {
@@ -461,6 +799,7 @@ final class PairingTests: XCTestCase {
         case windowTarget = 17, hittable = 18, changed = 19, keyboardSnapshot = 20
         case bitmap = 21, rotation = 22, extent = 23, color = 24, upright = 25
         case black = 26, brightness = 27, destination = 28, encoding = 29
+        case frameChanged = 30, origin = 31, bounds = 32, targetMoved = 33, enclosure = 34
     }
 
     private func ordinal(for name: String) -> Int? {
@@ -519,23 +858,23 @@ final class PairingTests: XCTestCase {
             sample = frames
             return values
         }), let (frame, anchor, target, keys) = sample else { return missing(.settle, refusal) }
-        let display = UIScreen.main.bounds.size
-        let scale = UIScreen.main.scale
+        let scale = Panel.scale
         let markerID = "fixture-traits-" + expected
 
         @MainActor func owned() -> CaptureGuard? {
             guard app.state == .runningForeground else { return .foreground }
             guard marker.exists, frame.encloses(anchor), anchor.matches(marker.frame) else { return .traits }
-            guard app.frame.matches(frame), abs(frame.minX) < 1e-8, abs(frame.minY) < 1e-8,
-                  abs(min(display.width, display.height) - min(frame.width, frame.height)) < 1e-8,
-                  abs(max(display.width, display.height) - max(frame.width, frame.height)) < 1e-8 else { return .geometry }
+            guard frame == app.frame else { return .frameChanged }
+            guard frame.origin == .zero else { return .origin }
+            guard frame.size == Panel.size(wide: wide) else { return .bounds }
             guard XCUIDevice.shared.orientation == (wide ? .landscapeLeft : .portrait) else { return .orientation }
             guard app.alerts.count == 0, app.sheets.count == 0, app.popovers.count == 0,
                   app.menus.count == 0, app.secureTextFields.count == 0, app.webViews.count == 0 else { return .overlay }
             guard app.descendants(matching: .any).matching(identifier: markerID).count == 1 else { return .traits }
             guard element.exists, element.elementType == subject.elementType, element.identifier == subject.identifier,
                   element.label == subject.label else { return .identity }
-            guard target.matches(element.frame), frame.encloses(target) else { return .geometry }
+            guard target.matches(element.frame) else { return .targetMoved }
+            guard frame.encloses(target) else { return .enclosure }
             guard app.keyboards.count == (input == nil ? 0 : 1) else { return .keyboardCount }
             if let input {
                 let keyboard = app.keyboards.element
@@ -565,7 +904,7 @@ final class PairingTests: XCTestCase {
                     keyboardWindow = true
                     continue
                 }
-                guard !found, marks.count == 1, window.frame.matches(frame), marks.element.frame.matches(anchor),
+                guard !found, marks.count == 1, window.frame == frame, marks.element.frame.matches(anchor),
                       marks.element.label == "Offline display" else { return .markedWindow }
                 let targets = window.descendants(matching: subject.elementType).matching(
                     NSPredicate(format: "identifier == %@ AND label == %@", subject.identifier, subject.label))
@@ -579,7 +918,7 @@ final class PairingTests: XCTestCase {
             }
             guard found else { return .markedWindow }
             guard element.isHittable && frame.intersects(element.frame) else { return .hittable }
-            guard app.state == .runningForeground && frame.matches(app.frame) else { return .changed }
+            guard app.state == .runningForeground && frame == app.frame else { return .changed }
             return nil
         }
 
@@ -594,8 +933,7 @@ final class PairingTests: XCTestCase {
         default: return missing(.image, .rotation)
         }
         let pixels = CGSize(width: swapped ? raw.height : raw.width, height: swapped ? raw.width : raw.height)
-        guard scale == 2 || scale == 3, abs(pixels.width - frame.width * scale) < 1e-8,
-              abs(pixels.height - frame.height * scale) < 1e-8 else { return missing(.image, .extent) }
+        guard Panel.accepts(frame, wide: wide, pixels: pixels) else { return missing(.image, .extent) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -673,8 +1011,18 @@ final class PairingTests: XCTestCase {
 
         var viewport: CGRect { page.visible(in: app, nav: nav, tab: tab, keys: keys) }
 
-        var consistent: Bool {
-            [app, page, field, keys, tab, nav].allSatisfy(\.usable) && app.width > app.height
+        var containerMeasured: Bool { [app, page, keys, tab, nav].allSatisfy(\.usable) }
+        var measurable: Bool { containerMeasured && field.usable }
+        var consistent: Bool { containerConsistent && field.usable }
+
+        func matches(_ other: Layout) -> Bool {
+            app.matches(other.app) && page.matches(other.page)
+                && (field.usable ? field.matches(other.field) : field.sameBounds(other.field))
+                && keys.matches(other.keys) && tab.matches(other.tab) && nav.matches(other.nav)
+        }
+
+        var containerConsistent: Bool {
+            containerMeasured && app.width > app.height
                 && app.encloses(page) && keys.docked(in: app) && app.encloses(nav) && app.encloses(tab)
                 && nav.maxY <= tab.minY && nav.maxY <= keys.minY
                 && nav.maxX > page.minX && nav.minX < page.maxX
@@ -689,8 +1037,156 @@ final class PairingTests: XCTestCase {
         }
     }
 
+    private func assertRevealPolling() {
+        let phone = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let header = CGRect(x: 0, y: 0, width: 402, height: 98)
+        let tab = CGRect(x: 0, y: 791, width: 402, height: 83)
+        let bars = phone.visible(in: phone, nav: header, tab: tab, keys: nil)
+        let transientKeys = CGRect(x: 0, y: 680, width: 402, height: 314)
+        let blocked = phone.visible(in: phone, nav: header, tab: nil, keys: transientKeys)
+        let code = CGRect(x: 16, y: 400, width: 370, height: 48)
+        let lower = CGRect(x: 16, y: 800, width: 370, height: 48)
+        let rest = CGRect(x: 16, y: 500, width: 370, height: 48)
+        let upper = CGRect(x: 16, y: 40, width: 370, height: 48)
+        var poll = RevealPoll()
+        var decision = RevealStep.invalid
+        func tick(_ ms: Int, _ target: CGRect?, hit: Bool = true, afterDrag: Bool = true, clip: CGRect? = nil) -> Bool {
+            let visible = clip ?? (afterDrag ? bars : phone.visible(in: phone, nav: header, tab: nil, keys: nil))
+            let current = visible.usable ? target : nil
+            let hits = current != nil && hit
+            decision = RevealStep.next(frame: current, viewport: visible, hittable: hits, swipes: afterDrag ? 1 : 0,
+                                       previous: afterDrag ? (lower, bars) : nil)
+            let sample = RevealPoll.Sample(scroll: phone, window: phone, viewport: visible,
+                                           target: current, hittable: hits, step: decision)
+            return poll.observe(sample, afterDrag: afterDrag, elapsed: .milliseconds(ms))
+        }
+        XCTAssertFalse(tick(0, code, afterDrag: false, clip: blocked))
+        XCTAssertFalse(poll.covered)
+        XCTAssertTrue(tick(75, code, afterDrag: false))
+        XCTAssertEqual(decision, .ready)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, code, afterDrag: false, clip: blocked))
+        XCTAssertFalse(tick(2_000, code, afterDrag: false, clip: blocked))
+        XCTAssertFalse(poll.covered)
+        XCTAssertTrue(tick(0, lower, afterDrag: false, clip: phone))
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, lower))
+        XCTAssertEqual(decision, .stalled)
+        XCTAssertFalse(tick(75, rest))
+        XCTAssertFalse(tick(299, rest))
+        XCTAssertTrue(tick(300, rest))
+        XCTAssertEqual(decision, .ready)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, rest))
+        XCTAssertFalse(tick(150, upper))
+        XCTAssertFalse(tick(225, upper))
+        XCTAssertTrue(tick(375, upper))
+        XCTAssertEqual(decision, .down)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, lower))
+        XCTAssertTrue(tick(225, lower))
+        XCTAssertEqual(decision, .stalled)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, rest))
+        XCTAssertFalse(tick(150, rest, clip: blocked))
+        XCTAssertFalse(tick(225, rest))
+        XCTAssertFalse(tick(375, rest, clip: phone))
+        XCTAssertFalse(tick(450, rest, clip: phone))
+        XCTAssertTrue(tick(600, rest, clip: phone))
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, nil))
+        XCTAssertTrue(tick(225, nil))
+        XCTAssertEqual(decision, .missing)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, nil))
+        XCTAssertFalse(tick(150, rest))
+        XCTAssertFalse(tick(225, rest))
+        XCTAssertTrue(tick(375, rest))
+        poll = RevealPoll()
+        XCTAssertFalse(tick(0, rest, hit: false))
+        XCTAssertFalse(tick(225, rest, hit: false))
+        XCTAssertTrue(poll.covered)
+        XCTAssertFalse(tick(2_000, rest))
+        XCTAssertFalse(poll.covered)
+        poll = RevealPoll()
+        XCTAssertFalse(tick(1_800, rest))
+        XCTAssertFalse(tick(2_025, rest))
+        poll = RevealPoll()
+        for ms in stride(from: 0, through: 2_000, by: 75) {
+            XCTAssertFalse(tick(ms, rest.offsetBy(dx: 0, dy: CGFloat(ms) / 100)))
+        }
+        XCTAssertFalse(poll.covered)
+
+        let landscape = CGRect(x: 0, y: 78, width: 874, height: 272)
+        let clippedField = CGRect(x: 88, y: 402, width: 698, height: 0)
+        func fieldStep(_ y: CGFloat, _ height: CGFloat, x: CGFloat = 88, width: CGFloat = 698) -> RevealStep {
+            RevealStep.next(frame: CGRect(x: x, y: y, width: width, height: height),
+                            viewport: landscape, hittable: true, swipes: 0)
+        }
+        XCTAssertEqual(fieldStep(402, 0), .up)
+        XCTAssertEqual(fieldStep(350, 0), .up)
+        XCTAssertEqual(fieldStep(78, 0), .down)
+        XCTAssertEqual(fieldStep(42, 0), .down)
+        XCTAssertEqual(fieldStep(77, 22), .down)
+        XCTAssertEqual(fieldStep(329, 22), .up)
+        XCTAssertEqual(fieldStep(78, 22), .ready)
+        XCTAssertEqual(fieldStep(328, 22), .ready)
+        XCTAssertEqual(fieldStep(200, 0), .invalid)
+        XCTAssertEqual(fieldStep(402, 0, width: 0), .invalid)
+        XCTAssertEqual(fieldStep(402, -1), .invalid)
+        XCTAssertEqual(fieldStep(.nan, 0), .invalid)
+        XCTAssertEqual(fieldStep(.infinity, 0), .invalid)
+        XCTAssertEqual(fieldStep(402, 0, x: -1), .horizontal)
+        XCTAssertEqual(fieldStep(402, 0, width: 875), .oversized)
+        XCTAssertEqual(RevealStep.next(frame: clippedField, viewport: landscape, hittable: false, swipes: 1,
+                                       previous: (clippedField, landscape)), .stalled)
+        XCTAssertEqual(RevealStep.next(frame: clippedField, viewport: landscape, hittable: true, swipes: 4), .exhausted)
+
+        let personal = CGRect(x: 0, y: 194, width: 402, height: 597)
+        for page in [personal, phone] {
+            let visible = page.visible(in: phone, nav: header, tab: tab, keys: nil)
+            for direction in [RevealStep.up, .down] {
+                let y: CGFloat = direction == .up ? (page == personal ? 690 : 720) : visible.minY + 12
+                let row = CGRect(x: 16, y: y, width: 370, height: 48)
+                XCTAssertEqual(RevealStep.next(frame: row, viewport: visible, hittable: false,
+                                               swipes: 0, fallback: true), direction)
+                let lane = DragTrack.make(scroll: page, viewport: visible, window: phone,
+                                          editor: nil, controls: [row], covered: direction)
+                XCTAssertGreaterThanOrEqual((lane?.bottom ?? 0) - (lane?.top ?? 0), 32)
+                if direction == .up {
+                    XCTAssertLessThan(lane?.bottom ?? .infinity, visible.midY)
+                } else {
+                    XCTAssertGreaterThan(lane?.top ?? 0, visible.midY)
+                }
+                let obstruction = CGRect(x: 0, y: direction == .up ? visible.minY : visible.midY,
+                                         width: 402, height: visible.height / 2)
+                XCTAssertNil(DragTrack.make(scroll: page, viewport: visible, window: phone,
+                                            editor: nil, controls: [obstruction], covered: direction))
+                XCTAssertNil(DragTrack.make(scroll: obstruction, viewport: visible, window: phone,
+                                            editor: nil, controls: [], covered: direction))
+            }
+        }
+    }
+
     private func assertGeometryBoundaries() {
+        assertRevealPolling()
         assertCaptureBoundaries()
+        for rotated in [false, true] {
+            let panel = CGRect(origin: .zero, size: rotated ? CGSize(width: 874, height: 402) : CGSize(width: 402, height: 874))
+            let pixels = CGSize(width: panel.width * 3, height: panel.height * 3)
+            XCTAssertTrue(Panel.accepts(panel, wide: rotated, pixels: pixels))
+            XCTAssertFalse(Panel.accepts(panel, wide: !rotated, pixels: pixels))
+            for delta: CGFloat in [-1, 1, 0.25, .infinity, .nan] {
+                XCTAssertFalse(Panel.accepts(panel, wide: rotated, pixels: CGSize(width: pixels.width + delta, height: pixels.height)))
+                XCTAssertFalse(Panel.accepts(panel, wide: rotated, pixels: CGSize(width: pixels.width, height: pixels.height + delta)))
+                XCTAssertFalse(Panel.accepts(panel.offsetBy(dx: delta, dy: 0), wide: rotated, pixels: pixels))
+                XCTAssertFalse(Panel.accepts(panel.insetBy(dx: 0, dy: delta), wide: rotated, pixels: pixels))
+            }
+            XCTAssertFalse(Panel.accepts(panel, wide: rotated, pixels: CGSize(width: panel.width * 2, height: panel.height * 2)))
+            XCTAssertFalse(Panel.accepts(CGRect(x: 0, y: 0, width: pixels.width / 2, height: pixels.height / 2),
+                                         wide: rotated, pixels: pixels))
+            XCTAssertFalse(Panel.accepts(.zero, wide: rotated, pixels: pixels))
+        }
         let third: CGFloat = 1.0 / 3
         let rounded: CGFloat = 253.0 / 3 - 121.0 / 3
         XCTAssertLessThan(rounded, 44)
@@ -718,6 +1214,93 @@ final class PairingTests: XCTestCase {
         let send = CGRect(x: 742, y: 194, width: 44, height: 44)
         XCTAssertTrue(send.targetSized && layout.viewport.encloses(send))
         XCTAssertFalse(layout.viewport.encloses(send.offsetBy(dx: 0, dy: third)))
+        let modeled = CGRect(x: 78, y: 204, width: 718, height: 52)
+        let visible = layout.viewport
+        func next(_ rect: CGRect?, _ hits: Bool = true, _ swipes: Int = 0) -> RevealStep {
+            RevealStep.next(frame: rect, viewport: visible, hittable: hits, swipes: swipes)
+        }
+        XCTAssertEqual(next(send, true, 4), .ready)
+        XCTAssertEqual(next(send, false), .waitForHit)
+        XCTAssertEqual(next(modeled), .up)
+        XCTAssertEqual(next(modeled, false, 4), .exhausted)
+        XCTAssertEqual(RevealStep.next(frame: modeled, viewport: visible, hittable: true, swipes: 1,
+                                       previous: (modeled, visible)), .stalled)
+        XCTAssertEqual(RevealStep.next(frame: modeled, viewport: visible, hittable: true, swipes: 1,
+                                       previous: (modeled, visible.insetBy(dx: 0, dy: 1))), .up)
+        XCTAssertEqual(SendFailure.scope(0, absent: .container), .container)
+        XCTAssertEqual(SendFailure.scope(0), .missing)
+        XCTAssertNil(SendFailure.scope(1))
+        XCTAssertEqual(SendFailure.scope(2), .ambiguous)
+        XCTAssertNil(SendFailure.motion(first: modeled, current: modeled.offsetBy(dx: 0, dy: -20), expected: inset, keyboard: inset))
+        XCTAssertEqual(SendFailure.motion(first: modeled, current: send, expected: inset, keyboard: inset), .identity)
+        XCTAssertEqual(SendFailure.motion(first: send, current: send, expected: inset, keyboard: nil), .keyboard)
+        XCTAssertEqual(SendFailure.motion(first: send, current: send, expected: inset,
+                                          keyboard: inset.offsetBy(dx: 0, dy: third)), .keyboard)
+        XCTAssertEqual(next(send.offsetBy(dx: 0, dy: third)), .up)
+        XCTAssertEqual(next(send.offsetBy(dx: 0, dy: -116 - third)), .down)
+        XCTAssertEqual(next(send.offsetBy(dx: 0, dy: 1e-9)), .ready)
+        XCTAssertEqual(next(send.offsetBy(dx: 0, dy: 1e-6)), .up)
+        XCTAssertEqual(next(send.offsetBy(dx: -743, dy: 0)), .horizontal)
+        XCTAssertEqual(next(visible.insetBy(dx: 0, dy: -1)), .oversized)
+        XCTAssertEqual(next(nil), .missing)
+        XCTAssertEqual(next(.zero), .invalid)
+        XCTAssertEqual(next(.infinite), .invalid)
+        XCTAssertEqual(RevealStep.next(frame: send, viewport: .zero, hittable: true, swipes: 0), .invalid)
+        XCTAssertEqual(RevealStep.next(frame: modeled, viewport: landscape, hittable: true, swipes: 1), .ready)
+        XCTAssertTrue(DragTrack.padded(text).matches(CGRect(x: 78, y: 156, width: 718, height: 44)))
+        let path = DragTrack.make(scroll: landscape, viewport: visible, window: landscape,
+                                  editor: text, controls: [modeled])
+        XCTAssertEqual(path?.x, 804)
+        XCTAssertEqual((path?.bottom ?? 0) - (path?.top ?? 0), 102.4, accuracy: 1e-8)
+        XCTAssertNil(DragTrack.make(scroll: visible.insetBy(dx: 84, dy: 0), viewport: visible,
+                                    window: landscape, editor: text, controls: []))
+        XCTAssertNil(DragTrack.make(scroll: landscape, viewport: visible,
+                                    window: landscape, editor: text, controls: [visible]))
+        let cropped = CGRect(x: 78, y: 204, width: 718, height: 34)
+        let absent = CGRect(x: 78, y: 402, width: 718, height: 0)
+        func discover(_ rect: CGRect, hits: Bool = true) -> RevealStep {
+            RevealStep.next(frame: rect, viewport: visible, hittable: hits, swipes: 0, sending: true)
+        }
+        XCTAssertEqual(discover(cropped), .up)
+        XCTAssertEqual(discover(absent, hits: false), .up)
+        XCTAssertEqual(discover(cropped.offsetBy(dx: 0, dy: -10)), .tooSmall)
+        XCTAssertEqual(discover(cropped.offsetBy(dx: 0, dy: -126)), .down)
+        XCTAssertEqual(discover(send), .ready)
+        XCTAssertEqual(discover(send, hits: false), .waitForHit)
+        XCTAssertEqual(discover(.null), .invalid)
+        XCTAssertEqual(discover(.infinite), .invalid)
+        XCTAssertEqual(discover(CGRect(x: 78, y: 402, width: 718, height: -1)), .invalid)
+        let moving = CGRect(x: 78, y: 175, width: 718, height: 46)
+        let exposed = modeled.offsetBy(dx: 0, dy: -29 - third)
+        XCTAssertNil(SendFailure.motion(first: moving, current: exposed, expected: inset, keyboard: inset))
+        XCTAssertFalse(moving.sameBounds(exposed))
+        XCTAssertFalse(exposed.sameBounds(exposed.offsetBy(dx: 0, dy: third)))
+        XCTAssertTrue(exposed.sameBounds(exposed.offsetBy(dx: 0, dy: 1e-9)))
+        XCTAssertEqual(discover(exposed), .ready)
+        let refresh = CGRect(x: 0, y: -100, width: 874, height: 44)
+        XCTAssertEqual(DragTrack.make(scroll: landscape, viewport: visible, window: landscape,
+                                      editor: text, controls: [refresh, .zero, cropped])?.x, 804)
+        XCTAssertNil(DragTrack.make(scroll: landscape, viewport: visible, window: landscape,
+                                    editor: text, controls: [.null]))
+        let phone = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let bars = phone.visible(in: phone, nav: CGRect(x: 0, y: 0, width: 402, height: 98),
+                                 tab: CGRect(x: 0, y: 791, width: 402, height: 83), keys: nil)
+        let upper = CGRect(x: 16, y: 40, width: 370, height: 44)
+        let lower = CGRect(x: 16, y: 800, width: 370, height: 48)
+        XCTAssertEqual(RevealStep.next(frame: upper, viewport: bars, hittable: true, swipes: 0), .down)
+        XCTAssertEqual(RevealStep.next(frame: lower, viewport: bars, hittable: true, swipes: 0), .up)
+        XCTAssertEqual(RevealStep.next(frame: lower, viewport: phone, hittable: true, swipes: 0), .ready)
+        XCTAssertEqual(RevealStep.next(frame: lower.offsetBy(dx: 0, dy: -180), viewport: bars,
+                                       hittable: false, swipes: 1, fallback: true), .up)
+        XCTAssertEqual(RevealStep.next(frame: nil, viewport: .zero, hittable: false, swipes: 0), .invalid)
+        let narrow = CGRect(x: 0, y: 0, width: 320, height: 640)
+        let narrowClip = CGRect(x: 0, y: 60, width: 320, height: 380)
+        let fullRow = CGRect(x: 8, y: 290, width: 304, height: 44)
+        let fallback = DragTrack.make(scroll: narrow, viewport: narrowClip, window: narrow,
+                                      editor: nil, controls: [fullRow])
+        XCTAssertTrue((fallback?.bottom ?? .infinity) < fullRow.minY)
+        XCTAssertGreaterThanOrEqual(fallback?.x ?? 0, 24)
+        XCTAssertLessThanOrEqual(fallback?.x ?? .infinity, narrow.width - 24)
         let wide = CGRect(x: 0, y: 0, width: 800, height: 400)
         let limit = CGRect(x: 101, y: 272, width: 600, height: 120)
         XCTAssertTrue(limit.docked(in: wide))
@@ -771,12 +1354,9 @@ final class PairingTests: XCTestCase {
                   scroll.exists, field.exists else { return nil }
             let sample = Layout(app: app.frame, page: scroll.frame, field: field.frame, keys: app.keyboards.element.frame,
                                 tab: app.tabBars.element.frame, nav: app.navigationBars.element.frame)
-            if [sample.app, sample.page, sample.field, sample.keys, sample.tab, sample.nav].allSatisfy(\.usable) {
-                diagnostic = sample
-            }
-            guard sample.consistent, sample.viewport.encloses(sample.field), field.isHittable,
-                  step == 1 ? field.value as? String == "Test" : field.isEnabled && sample.field.targetSized
-            else { return nil }
+            if sample.measurable { diagnostic = sample }
+            guard field.isHittable, field.value as? String == "Test" else { return nil }
+            guard sample.consistent, sample.viewport.encloses(sample.field) else { return nil }
             accepted = sample
             return [sample.app, sample.page, sample.field, sample.keys, sample.nav, sample.tab]
         }
@@ -826,7 +1406,12 @@ final class PairingTests: XCTestCase {
         let scroll = activePage(app, tab: "Private PM", id: "pm-page")
         let fields = scroll.descendants(matching: .any).matching(identifier: "composer")
         let buttons = scroll.buttons.matching(identifier: "Send to PM")
-        XCTAssertTrue(until { fields.count == 1 && buttons.count == 1 })
+        guard until({ fields.count == 1 && buttons.count == 1 }) else {
+            let reason: SendFailure = fields.count > 1 || buttons.count > 1 ? .ambiguous : .missing
+            SendProbe.emit(reason, swipes: 0, flags: [buttons.count > 0, false, false, app.keyboards.count == 1],
+                           first: nil, end: nil)
+            return XCTFail("Expected one composer and action")
+        }
         let field = fields.element
         reveal(field, in: app, scoped: scroll)
         field.tap()
@@ -844,15 +1429,26 @@ final class PairingTests: XCTestCase {
         XCTAssertLessThanOrEqual(layout.field.maxY, layout.keys.minY + 1e-8)
         XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(field.value as? String == "Test")
-        let send = buttons.element
-        reveal(send, in: app, scoped: scroll)
-        checkTarget(send)
-        XCTAssertTrue(send.isEnabled)
-        let action = try XCTUnwrap(settled(app, scroll, send, step: 2))
-        XCTAssertTrue(action.field.targetSized)
-        XCTAssertTrue(action.consistent && action.viewport.targetSized && action.viewport.encloses(action.field))
-        XCTAssertLessThanOrEqual(action.field.maxY, action.keys.minY + 1e-8)
-        XCTAssertTrue(send.isHittable && send.isEnabled && keys.exists && field.value as? String == "Test")
+        let send = buttons.firstMatch
+        let probe = SendProbe(layout)
+        guard reveal(send, in: app, scoped: scroll, probe: probe) else { return }
+        guard let action = probe.accepted, probe.hittable, probe.enabled else {
+            probe.report(.unsettled)
+            return XCTFail("Send must settle above the open keyboard")
+        }
+        if let reason = probe.read(app, scroll, send) {
+            probe.report(reason)
+            return XCTFail("Expected the same composer and action")
+        }
+        guard let last = probe.last, last.matches(action), last.viewport.matches(action.viewport),
+              action.field.targetSized, action.consistent, action.viewport.targetSized, action.viewport.encloses(action.field),
+              action.field.maxY <= action.keys.minY + 1e-8, probe.hittable, probe.enabled, probe.keyboard,
+              last.field.targetSized, last.consistent, last.viewport.encloses(last.field),
+              last.field.maxY <= last.keys.minY + 1e-8 else {
+            probe.report(.layout)
+            return XCTFail("Send must remain available without submitting or dismissing")
+        }
+        action.report(2)
     }
 
     @MainActor func testVisualLightTabsAndWorkTargets() {

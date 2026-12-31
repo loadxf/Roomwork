@@ -48,15 +48,15 @@ TARGETS = (UI, HOSTED)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "8b0ebce51b0b0646122ab26db3936c0c4425e4b3"
-PARENT_MANIFEST = "45a6f21421468a2495577b8a0e1285556572f57d73537c07ac13f8fb52d5727c"
+PARENT = "9ee727fb3ff48761533d57c3bdd6da20baa3f2a5"
+PARENT_MANIFEST = "43ff996142c8b0cdd358abc778786bc5801eb74b1cdfcc8409dff1326462b696"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "85cef0c45ca6af77b4d322d9e06d5eaba88905b48a5ba63bbfff497dc9e19fe1",
-    "core/ios/CI/apple.py": "87582e86f923417b26d6d9672793cac01ec76eeabd8916fadccf2d793b38bc76",
-    "core/ios/RoomworkUITests/PairingTests.swift": "728b2bbc06a386531e820f60645878b1d944c5fad7e9f30a30d1463ec0045162",
+    ".github/workflows/roomwork-ios.yml": "8a65e504f68c7699ef864520c2f3c32e90d4337a1ec99778732489d8592c2340",
+    "core/ios/CI/apple.py": "8a243b31e1decf234bf64b3ed1a6e4f3cadcce64838c164c4a30545bd1fd6150",
+    "core/ios/RoomworkUITests/PairingTests.swift": "7bcd17cb4ec1463df21ceed9dea6c2ef47292fb15983c13258e700233974830d",
 }
-SLOT_SHA256 = "68879d1074424d72fa9f5eccc9ba58eeda62cf74b30e87eab5edf17d0c6ee61d"
+SLOT_SHA256 = "40485352af52facb7d513a24c323e61f6d5b58edb4331d76b1b2e9e5a4d9df3f"
 
 
 TEXT_SIGNALS = {
@@ -575,6 +575,8 @@ def run_xcode(work, name, command, deadline, expected=()):
             for step, rects in markers.rectangles.items():
                 if rects is not None:
                     evidence(UI, "stream", "", index=6, step=step, rects=rects)
+            if markers.send is not None:
+                evidence(UI, "stream", "", index=6, send=markers.send)
             for ordinal, refusal in markers.captures.items():
                 evidence(UI, "stream", "", capture=[ordinal, *refusal])
         if markers and markers.records:
@@ -636,7 +638,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "21",
+        "GITHUB_RUN_NUMBER": "22",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -1226,8 +1228,23 @@ def snapshot(text, index):
 
 
 # Match PairingTests.CaptureStage and CaptureGuard. Stages 2 and 3 share owned().
-OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(8, 21)})
+OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 35)})
 CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
+
+
+COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
+
+
+def send_failure(line):
+    # Only a complete terminal observation. -4097 in both positions means no usable pair.
+    if not re.fullmatch(rf"RWSEND:6:(?:[1-9]|1[0-7]):[0-4]:[01]{{4}}:{COORDINATE}(?:,{COORDINATE}){{3}}", line):
+        return None
+    reason, swipes, flags, bounds = line.partition("RWSEND:6:")[2].split(":")
+    values = list(map(int, bounds.split(",")))
+    for low, high in (values[:2], values[2:]):
+        if not (low == high == -4097 or -4096 <= low <= high <= 4096):
+            return None
+    return [int(reason), int(swipes), *map(int, flags), *values]
 
 
 class MarkerStream:
@@ -1237,6 +1254,8 @@ class MarkerStream:
         self.records = []
         self.rectangles = {}
         self.captures = {}
+        self.send = None
+        self.seen_send = False
         self.seen = set()
         self.capture_count = 0
         self.pending = b""
@@ -1250,12 +1269,18 @@ class MarkerStream:
             if len(raw) > 512 or b"RW" not in raw:
                 continue
             line = raw.decode(errors="replace").removesuffix("\r")
-            if self.target == UI and "RWCAP:" in line:
-                if (
-                    self.capture_count <= 9
-                    and line.count("RWCAP:") == 1
-                    and re.fullmatch(LOG_PREFIX + r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line)
-                ):
+            if self.target == UI:
+                prefix = PREFIX.match(line)
+                if re.search(r"RW(?:CAP|SEND|RECT|UI):[0-9]", prefix[0]):
+                    continue
+                line = line[prefix.end() :]
+            if self.target == UI and line.startswith("RWSEND:"):
+                if data := send_failure(line):
+                    self.send = None if self.seen_send else data
+                    self.seen_send = True
+                continue
+            if self.target == UI and line.startswith("RWCAP:"):
+                if self.capture_count <= 9 and re.fullmatch(r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line):
                     ordinal, stage, reason = map(int, line.partition("RWCAP:")[2].split(":"))
                     if reason in CAPTURE_CODES[stage]:
                         self.capture_count += 1
@@ -1267,18 +1292,19 @@ class MarkerStream:
                             self.seen.add(ordinal)
                             self.captures[ordinal] = [stage, reason]
                 continue
+            if self.target == UI and re.fullmatch(rf"RWRECT:6:[12]:{COORDINATE}(?:,{COORDINATE}){{19}}", line):
+                step, values = line.split("RWRECT:6:")[1].split(":")
+                rects = [int(x) for x in values.split(",")]
+                if all((-4096 if i % 4 < 2 else 0) <= n <= 4096 for i, n in enumerate(rects)):
+                    self.rectangles[int(step)] = rects if int(step) not in self.rectangles else None
+                continue
             if len(self.records) >= 48:
                 continue
             if self.target == HOSTED:
                 stage = line.rpartition("RWAPP:")[2]
                 if stage in APP_STAGES and re.fullmatch(LOG_PREFIX + r"RWAPP:[a-z-]+", line):
                     self.records.append(stage)
-            elif re.fullmatch(LOG_PREFIX + r"RWRECT:6:[12]:-?[0-9]{1,4}(?:,-?[0-9]{1,4}){19}", line):
-                step, values = line.split("RWRECT:6:")[1].split(":")
-                rects = [int(x) for x in values.split(",")]
-                if all((-4096 if i % 4 < 2 else 0) <= n <= 4096 for i, n in enumerate(rects)):
-                    self.rectangles[int(step)] = rects if int(step) not in self.rectangles else None
-            elif re.fullmatch(LOG_PREFIX + r"RWUI:[1-4679]:[A-Za-z01?:-]+", line):
+            elif self.target == UI and re.fullmatch(r"RWUI:[1-4679]:[A-Za-z01?:-]+", line):
                 index = int(line.partition("RWUI:")[2][0])
                 if data := snapshot(line, index):
                     self.records.append([index, *data])
@@ -2167,32 +2193,61 @@ def frame_reason(error, fallback):
     return fallback
 
 
-def objects(doc):
-    pending = [(doc, 0)]
+def objects(doc, references, names=None):
+    # Walk each edge once. A claim can compete even when its enclosing array
+    # or activity is malformed and therefore cannot confer ownership.
+    pending = [(doc, 0, "", False)]
     count = 0
     while pending:
-        node, depth = pending.pop()
+        node, depth, edge, in_name = pending.pop()
+        if in_name and isinstance(node, str) and node in SCREENS:
+            check(names is not None, "frame-orphan")
+            names[node] += 1
         if not isinstance(node, (dict, list)):
             continue
-        children = node.values() if isinstance(node, dict) else node
-        count += len(children)
+        count += len(node)
         check(depth <= 64 and count <= 100_000, "frame-size")
-        pending.extend((child, depth + 1) for child in children)
-        if isinstance(node, dict):
-            yield node
+        if isinstance(node, list):
+            pending.extend((child, depth + 1, "", in_name) for child in node)
+            continue
+        if kind(node) == "Reference" and edge != "payloadRef":
+            ref = reference_id(node)
+            check(ref is not None, "frame-reference")
+            references.add(ref)
+        for key, child in node.items():
+            if key.endswith("Ref") and key != "payloadRef":
+                ref = reference_id(child)
+                check(ref is not None, "frame-reference")
+                references.add(ref)
+            # Keep malformed nested name claims, without interpreting a type
+            # descriptor, UTI or reference identifier as an attachment label.
+            nested = in_name and key not in ("id", "_type", "uniformTypeIdentifier") and not key.endswith("Ref")
+            pending.append((child, depth + 1, key, key == "name" or nested))
+        yield node
 
 
 def kind(node):
-    return node.get("_type", {}).get("_name")
+    info = node.get("_type") if isinstance(node, dict) else None
+    name = info.get("_name") if isinstance(info, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def array_rows(wrapper):
+    if not isinstance(wrapper, dict) or wrapper.keys() - {"_type", "_values"}:
+        return None
+    if "_type" in wrapper and wrapper["_type"] != {"_name": "Array"}:
+        return None
+    rows = wrapper.get("_values", [] if "_type" in wrapper else None)
+    return rows if isinstance(rows, list) else None
 
 
 def single(node, field, expected):
-    rows = node[field]["_values"]
-    check(type(rows) is list and len(rows) == 1 and kind(rows[0]) == expected, "frame-scope")
+    rows = array_rows(node.get(field))
+    check(rows is not None and len(rows) == 1 and kind(rows[0]) == expected, "frame-scope")
     return rows[0]
 
 
-def frame_action(root, phone):
+def frame_action(root, phone, references):
     check(kind(root) == "ActionsInvocationRecord", "frame-invocation")
     action = single(root, "actions", "ActionRecord")
     result = action["actionResult"]
@@ -2206,7 +2261,11 @@ def frame_action(root, phone):
         and device["identifier"]["_value"] == phone,
         "frame-action",
     )
-    for node in objects(root):
+    for node in objects(root, references):
+        check(
+            kind(node) != "ActionTestAttachment" and "payloadRef" not in node and "attachments" not in node,
+            "frame-orphan",
+        )
         if kind(node) == "ActionRecord" or "runDestination" in node:
             check(node is action, "frame-action")
         if kind(node) == "ActionRunDestinationRecord" or "targetDeviceRecord" in node:
@@ -2232,14 +2291,22 @@ def frame_method(node):
     return method, valid
 
 
-def frame_ref(node, field):
-    ref = node.get(field)
+def reference_id(ref):
     key = ref.get("id") if isinstance(ref, dict) else None
     value = key.get("_value") if isinstance(key, dict) else None
+    # A container in a scalar slot could hide multiple competing IDs.
+    check(
+        not isinstance(ref, list) and not isinstance(key, list) and not isinstance(value, (dict, list)),
+        "frame-reference",
+    )
     return value if isinstance(value, str) and FRAME_ID.fullmatch(value) else None
 
 
-def frame_claims(plan, identified):
+def typed_field(node, expected):
+    return isinstance(node, dict) and ("_type" not in node or kind(node) == expected)
+
+
+def frame_claims(plan, identified, references):
     check(kind(plan) == "ActionTestPlanRunSummaries", "frame-plan")
     run = single(plan, "summaries", "ActionTestPlanRunSummary")
     target = single(run, "testableSummaries", "ActionTestableSummary")
@@ -2247,15 +2314,15 @@ def frame_claims(plan, identified):
     if "name" in target:
         check(target["name"]["_value"] in (UI, UI + ".xctest"), "frame-target")
     # Only metadata reached through this testable's suite edges can own a summary.
-    nodes = list(objects(plan))
+    nodes = list(objects(plan, references))
     scoped = set()
-    pending = [target["tests"]["_values"]]
+    pending = [array_rows(target.get("tests"))]
     while pending:
         rows = pending.pop()
         check(type(rows) is list and len(rows) <= 128, "frame-suite")
         for row in rows:
             if kind(row) == "ActionTestSummaryGroup":
-                pending.append(row["subtests"]["_values"])
+                pending.append(array_rows(row.get("subtests")))
             else:
                 check(kind(row) == "ActionTestMetadata", "frame-case")
                 scoped.add(id(row))
@@ -2267,13 +2334,16 @@ def frame_claims(plan, identified):
             check(node is run, "frame-run")
         if kind(node) == "ActionTestableSummary" or "targetName" in node:
             check(node is target, "frame-target")
-        check("payloadRef" not in node, "frame-plan")
+        check(
+            kind(node) != "ActionTestAttachment" and "payloadRef" not in node and "attachments" not in node,
+            "frame-orphan",
+        )
         if kind(node) != "ActionTestMetadata" and "summaryRef" not in node:
             continue
         check(id(node) in scoped and len(scoped) <= 18, "frame-orphan")
         method, valid = frame_method(node)
         counts[method] += 1
-        ref = frame_ref(node, "summaryRef")
+        ref = reference_id(node.get("summaryRef"))
         if ref:
             claims[ref].append(method if valid else None)
         if not ref:
@@ -2291,22 +2361,55 @@ def frame_claims(plan, identified):
     return owners, issues
 
 
-def activity_attachments(summary):
-    pending = [summary.get("activitySummaries", {}).get("_values", [])]
+def scoped_attachments(summary, issues):
+    # Only direct members reached through intact activity edges may export.
+    # Keep walking other branches when a sibling is malformed.
+    def rows(parent, field, reason):
+        if field not in parent:
+            return []
+        items = array_rows(parent[field])
+        if items is None:
+            issues.add(reason)
+            return []
+        return items
+
+    pending = list(rows(summary, "activitySummaries", "frame-activities"))
+    activities = set()
+    scoped = set()
     while pending:
-        rows = pending.pop()
-        check(type(rows) is list, "frame-activities")
-        for row in rows:
-            if kind(row) == "ActionTestActivitySummary":
-                pending.append(row.get("subactivities", {}).get("_values", []))
-                items = row.get("attachments", {}).get("_values", [])
-                check(type(items) is list, "frame-attachments")
-                yield from items
+        row = pending.pop()
+        if kind(row) != "ActionTestActivitySummary":
+            issues.add("frame-activities")
+            continue
+        activities.add(id(row))
+        pending.extend(rows(row, "subactivities", "frame-activities"))
+        for item in rows(row, "attachments", "frame-attachments"):
+            if kind(item) != "ActionTestAttachment":
+                issues.add("frame-attachments")
+            else:
+                scoped.add(id(item))
+    return activities, scoped
 
 
-def frame_selection(owners, get, plan_id):
-    # Inspect each distinct summary once, even for nonvisual and refused owners.
-    # If a referenced summary cannot be read, exclusivity cannot be proved.
+def unrelated_attachment(name):
+    # A label never becomes a path. Reserve whole frame tokens in either
+    # order, plus compact spellings and one-character truncations at a join.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,255}", name) or name.endswith((" ", ".")) or ".." in name:
+        return False
+    parts = re.findall("[a-z0-9]+", name.lower())
+    compact = "".join(parts)
+    for key in SCREENS:
+        stem, variant = key.split("-")
+        if stem in parts or variant in parts or stem + variant in compact or variant + stem in compact:
+            return False
+        if abs(len(compact) - len(stem + variant)) <= 1 and (compact.startswith(stem) or compact.endswith(variant)):
+            return False
+    return True
+
+
+def frame_selection(owners, get, plan_id, references=()):
+    # Resolve conflicts only after inventorying every readable summary.
+    reserved = {plan_id, *owners, *references}
     names = Counter()
     payloads = Counter()
     candidates = []
@@ -2318,30 +2421,53 @@ def frame_selection(owners, get, plan_id):
         if owner is None or frame_method(summary) != (owner, True):
             issues.add("frame-summary")
             owner = None
-        nodes = list(objects(summary))
-        scoped = {id(item) for item in activity_attachments(summary)}
+        nodes = list(objects(summary, reserved, names))
+        activities, scoped = scoped_attachments(summary, issues)
         for node in nodes:
             check(node is summary or kind(node) != "ActionTestSummary", "frame-summary")
+            if "activitySummaries" in node and node is not summary:
+                issues.add("frame-orphan")
+            if id(node) not in activities and (
+                "attachments" in node or "subactivities" in node or kind(node) == "ActionTestActivitySummary"
+            ):
+                issues.add("frame-orphan")
             if "payloadRef" not in node and kind(node) != "ActionTestAttachment":
                 continue
-            payload = frame_ref(node, "payloadRef")
+            if id(node) not in scoped:
+                issues.add("frame-orphan")
+            payload = reference_id(node.get("payloadRef"))
             if payload:
                 payloads[payload] += 1
             field = node.get("name")
             name = field.get("_value") if isinstance(field, dict) else None
-            if isinstance(name, str) and name in SCREENS:
-                names[name] += 1
-            if not payload or kind(node) != "ActionTestAttachment" or not isinstance(name, str):
+            reference = node.get("payloadRef")
+            if (
+                not payload
+                or kind(node) != "ActionTestAttachment"
+                or not isinstance(name, str)
+                or not typed_field(field, "String")
+                or not typed_field(node.get("uniformTypeIdentifier"), "String")
+                or not typed_field(reference, "Reference")
+                or not typed_field(reference.get("id"), "String")
+            ):
                 issues.add("frame-attachments")
                 if isinstance(name, str) and name in SCREENS:
                     refused[name] = "frame-attachments"
             elif name in SCREENS:
                 candidates.append((name, payload, owner if id(node) in scoped else None, node))
-            elif name != "Automatic" and not name.startswith("Screenshot"):
+            elif not unrelated_attachment(name):
                 issues.add("frame-name")
+            else:
+                uti = node.get("uniformTypeIdentifier")
+                value = uti.get("_value") if isinstance(uti, dict) else None
+                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", value):
+                    issues.add("frame-attachments")
+    aliases = {key for key, count in payloads.items() if count > 1 or key in reserved}
+    if aliases or any(count > 1 for count in names.values()):
+        issues.add("frame-alias")
     chosen = {}
     for name, payload, owner, item in candidates:
-        if names[name] != 1 or payloads[payload] != 1 or payload in owners or payload == plan_id:
+        if names[name] != 1 or payload in aliases:
             refused[name] = "frame-alias"
             continue
         try:
@@ -2384,11 +2510,8 @@ def frame_bytes(path, remaining):
         "frame-format",
     )
     width, height = (int.from_bytes(data[i : i + 4], "big") for i in (16, 20))
-    short, long = sorted((width, height))
-    check(
-        640 <= short <= 1600 and 1.6 <= long / short <= 2.4 and (width > height) == path.stem.endswith("-wide"),
-        "frame-extent",
-    )
+    expected = (2622, 1206) if path.stem.endswith("-wide") else (1206, 2622)
+    check((width, height) == expected, "frame-extent")
     # Only fixed, public color/scale descriptors. Profiles, free text, iDOT,
     # orientation, animations and unknown ImageIO metadata are not evidence.
     descriptors = {
@@ -2471,12 +2594,13 @@ def screens(work):
         found, _, _, _, unsupported, bundles, empty, _ = tree_evidence(tree, phone, UI, expected)
         check(bundles and not empty and not unsupported, "frame-tree")
         phase = "frame-action"
-        plan_id = frame_action(get(), phone)
+        references = set()
+        plan_id = frame_action(get(), phone, references)
         phase = "frame-plan"
-        owners, issues = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found})
+        owners, issues = frame_claims(get("--id", plan_id), {key.split("/")[1] for key in found}, references)
         check(plan_id not in owners, "frame-plan")
         phase = "frame-summary"
-        chosen, invalid, refused = frame_selection(owners, get, plan_id)
+        chosen, invalid, refused = frame_selection(owners, get, plan_id, references)
         issues.update(invalid)
     except (*errors, IndexError, RecursionError, OverflowError) as error:
         reason = "frame-timeout" if isinstance(error, CommandTimeout) else frame_reason(error, phase)
