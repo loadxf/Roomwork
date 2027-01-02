@@ -50,15 +50,15 @@ TARGETS = (HOSTED, UI)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "57dc6845ed3372a961973bf291a1b024f1d4ab37"
-PARENT_MANIFEST = "13b9fe2821f053e4cf31ce7171e67f263d0ed2746d74541b752aba10afe4b8d6"
+PARENT = "b36a5e37261b2d14ab0ff4c5710e6fb2094e3dcd"
+PARENT_MANIFEST = "50b23bd74fb50f50f23d7a4a0f23af6359c8b896c3b76c5e7810fd8088911af0"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "0dd4571dfb414d656021eb64d661229cef14ceb4f47da9c57f9a26e44797a76e",
-    "core/ios/CI/apple.py": "1736287005e73a74d10a5e52c940e926ff20e47a976580fe68e89c9a58e6ca77",
-    "core/ios/RoomworkUITests/PairingTests.swift": "a0227d8195c7d88449c755936d158e0eb151b7c814ce0be4ec731c0156a2c42c",
+    ".github/workflows/roomwork-ios.yml": "748b236888db394c582c783e2e19a860fda9fbe6718bc33bed561b032cfb3ff7",
+    "core/ios/CI/apple.py": "f1309057467684353598f7588a27e8db7343915879ab31e2dbf6c177ba5d0f13",
+    "core/ios/RoomworkUITests/PairingTests.swift": "ec84df89437bcc649fc25706019b6a4c5645250b3c9bdedd81fdb6dd0517a00f",
 }
-SLOT_SHA256 = "bec1cdcff1914f041bc4e7c1ef1376ec1756856ddc65c6ce6a665de0f23db33a"
+SLOT_SHA256 = "53d5fab154b02bf5e3a2ca78e1712c22eb662f7767f9d090fd4920bf4550729d"
 
 
 TEXT_SIGNALS = {
@@ -591,15 +591,28 @@ def run_xcode(work, name, command, deadline, expected=()):
                     evidence(UI, "stream", "", index=6, step=step, rects=rects)
             if markers.send is not None:
                 evidence(UI, "stream", "", index=6, send=markers.send)
-                if markers.send[0] == LANE_CODE and 6 in markers.lanes:
-                    evidence(UI, "stream", "", index=6, lane=markers.lanes[6])
+                lane = markers.lanes.get(6)
+                if lane and lane_fits(markers.send, lane):
+                    evidence(UI, "stream", "", index=6, lane=lane)
+                    root = markers.roots.get(SEND_ROOT)
+                    if root and windows_fit(markers.send, lane, root):
+                        evidence(UI, "stream", "", index=6, root=root)
             for ordinal, refusal in markers.captures.items():
                 evidence(UI, "stream", "", capture=[ordinal, *refusal])
                 detail = markers.keyboards.get(ordinal)
-                if detail and detail[:2] == refusal:
+                detail = detail if detail and detail[:2] == refusal else None
+                node = markers.nodes.get(ordinal)
+                # The reason tells which walk it was. A node that this one cannot have refused is left out before the windows are
+                # compared with it.
+                roles = WALK_CODES.get(refusal[1], ())
+                if not (detail and node and node[0] == refusal[0] and node_fits(ordinal, roles, node[1:], detail)):
+                    node = None
+                root = markers.roots.get(ordinal)
+                if root and root_fits(ordinal, refusal, root, detail, node):
+                    evidence(UI, "stream", "", root=[ordinal, *root])
+                if detail:
                     evidence(UI, "stream", "", keyboard=[ordinal, *detail])
-                    node = markers.nodes.get(ordinal)
-                    if node and node[0] == refusal[0] and refusal[1] in WALK_CODES:
+                    if node:
                         evidence(UI, "stream", "", node=[ordinal, *node])
                     board = markers.boards.get(ordinal)
                     if board and board[0] == refusal[0] and refusal[1] == BOARD_CODE:
@@ -607,9 +620,14 @@ def run_xcode(work, name, command, deadline, expected=()):
             for index, row in markers.reveals.items():
                 evidence(UI, "stream", "", index=index, reveal=row)
                 look = markers.looks.get(index)
-                # The same event: caller, drags, second tries and number of looks.
-                if look and [*look[:3], sum(look[LOOK_COUNTS])] == [row[0], *row[2:4], row[-2]]:
+                if look and look_fits(index, row, look):
                     evidence(UI, "stream", "", index=index, look=look)
+                page = markers.pages.get(index)
+                if page and page[:2] == [row[0], PAGE_ENDS.get(row[1])]:
+                    evidence(UI, "stream", "", index=index, page=page)
+                drag = markers.drags.get(index)
+                if drag and drag[:2] == [row[0], row[2]]:
+                    evidence(UI, "stream", "", index=index, drag=drag)
             for index, timing in markers.timings.items():
                 evidence(UI, "stream", "", index=index, timing=timing)
         if markers and markers.records:
@@ -671,7 +689,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "25",
+        "GITHUB_RUN_NUMBER": "26",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -697,6 +715,7 @@ def reviewed_slot():
         and sha
         not in (
             PARENT,
+            "57dc6845ed3372a961973bf291a1b024f1d4ab37",
             "92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f",
             "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a",
             "0" * 40,
@@ -1361,6 +1380,9 @@ APP_STAGES = set(
 )
 PROBE = re.compile(r"(?:^|\s)RWUI:([1267]):(paired):(fixture):|(?:^|\s)RWUI:([349]):(unpaired):(fixture|foreground):")
 STATES = {"unknown", "notRunning", "runningBackgroundSuspended", "runningBackground", "runningForeground"}
+LAUNCH_SHARE = (
+    6  # of the 48 records, for each of the seven cases of RWUI. A case ends with its first report, of two lines.
+)
 
 
 def snapshot(text, index):
@@ -1382,20 +1404,419 @@ def snapshot(text, index):
 OWNERSHIP_CODES = frozenset({2, 3, 4, 5, 6, *range(9, 21), *range(30, 45)})
 CAPTURE_CODES = {1: range(1, 9), 2: OWNERSHIP_CODES, 3: OWNERSHIP_CODES, 4: range(21, 30)}
 KEYBOARD_CODES = range(35, 43)
-WALK_CODES = (11, 15)
 BOARD_CODE = 11  # keyboard content, the only refusal that RWBOARD explains
+# The refusals that RWNODE explains, each with the roles of the windows that were walked. 0 is the keyboard by itself.
+WALK_CODES = {BOARD_CODE: (0,), 15: (1, 2, 3)}
 LANE_CODE = 22  # window identity, the only refusal that RWLANE explains
+SEND_ROOT = 0  # where the windows of a Send drag are kept, beside those of the nine frames
+PAGE_ENDS = {24: 3, 25: 4, 26: 5}  # a reveal without its one page, and how the look or the tree before a drag ended
 LOOK_COUNTS = slice(7, 23)  # one count for each way in which a look can end
+KNOWN_TIME = 28  # when the last look that saw everything ended, then its step and its edges
+# The guards of a lane that walk a whole window, each with the role of that window. RWROOT names the same window with its node.
+WALK_GUARDS = {5: 2, 11: 4}
+LONGEST_TIME = 99_999  # what the harness cuts a time at
+PATIENCE = 10_000  # the milliseconds of one decision. No look begins after them, and only their end cuts one short.
+REST = 225  # the least milliseconds between the ends of two equal looks. Only then is a page at rest.
+TURNS = {2: (3, 4, 10, 11), 3: (11,), 4: (11,), 11: (3, 4)}  # what the step of a last look can become in the decision
+MOVES = (*TURNS, 5)  # the steps of a look after which a drag can be tried
+LAST_DRAG = 6  # how many drags an ordinary reveal makes at most
+# The cases whose reveals name their page. They never drag for a row that no hit reaches, and every other one does.
+SCOPED_CASES = (6, 7)
+STEP_CODES = {2: 11, 7: 7, 8: 8, 10: 12, 11: 9}  # what a decision refuses at once for the step that it came to
+DRAG_CODES = (5, 9, 10, 18, 19, 20, 21, 23, 24, 25, 26)  # why a drag that was decided on is not made
 
 
 COORDINATE = r"(?:0|-?[1-9][0-9]{0,3})"
 COUNT = r"(?:0|[1-9][0-9]{0,2})"
+SMALL = r"(?:0|[1-9][0-9]?)"
 MILLISECONDS = r"(?:0|[1-9][0-9]{0,4})"
+# A node of a walk: rule, kind, depth, children, three counts, and which attributes hold anything. A value that is not
+# text says something, and one that is not there neither is text nor says anything.
+WALK = rf"(?:[0-9]|1[0-9]|20):[0-9](?::{COUNT}){{5}}:[01]{{4}}(?:000|101|110|111)[01]"
+
+# The kinds of node that each rule can refuse, by the number in WalkFailure. 0 is a whole tree and no single node.
+# What a frame can refuse beside the keyboard, in the window of the page, of the keyboard or of both. A key has no place there, so it
+# is refused for that alone.
+BESIDE_RULES = {
+    **dict.fromkeys((1, 2), (1, 2, *range(4, 10))),
+    5: (1, 2, 5),
+    6: range(6, 10),
+    7: (1, 2, 4, 5),
+    8: (2, 5),
+    **dict.fromkeys((9, 10), (5,)),
+    13: (2,),
+}
+# The page's own parts, which only its window has, and only in a frame.
+PART_RULES = {**dict.fromkeys((3, 4), (1, 2, *range(4, 10))), 17: (0,)}
+# The same keyboard has passed by itself just before its window is walked. So nothing in it is refused there any more, but for a limit
+# and for a dock button that is one too many.
+BOARD_RULES = BESIDE_RULES | {1: range(1, 10), 8: (1, 2, 3, 5), 10: (4, 5), **dict.fromkeys((14, 16), (0,))}
+# The walks of a frame, by the role of the window. 0 is the keyboard by itself. It has been found in its place, and nothing is beside it.
+WALK_RULES = {
+    0: {
+        **dict.fromkeys((1, 2), range(1, 10)),
+        **dict.fromkeys((5, 8), range(2, 6)),
+        6: range(6, 10),
+        7: range(1, 6),
+        **dict.fromkeys((9, 10, 18), (4, 5)),
+        12: (2,),
+        15: (0,),
+        **dict.fromkeys((19, 20), (4,)),
+    },
+    1: BESIDE_RULES | PART_RULES | {10: (0, 5)},
+    2: BOARD_RULES,
+    3: BOARD_RULES | PART_RULES,
+    # The window that holds neither the page nor a keyboard.
+    4: {
+        1: (2, *range(4, 10)),
+        2: (1, 2, *range(4, 10)),
+        **dict.fromkeys((5, 8), (1, 2, 5)),
+        6: (4, *range(6, 10)),
+        **dict.fromkeys((9, 10, 13, 14), (5,)),
+        12: (1,),
+    },
+}
+# A drag asks for no names, walks no window with the page in it and has not walked the keyboard before.
+DRAG_RULES = {
+    **dict.fromkeys((1, 2), range(1, 10)),
+    6: range(6, 10),
+    **dict.fromkeys((7, 8), range(1, 6)),
+    **dict.fromkeys((9, 10), (4, 5)),
+    11: (3,),
+    12: (1, 2),
+    13: (2,),
+    **dict.fromkeys((14, 15), (0,)),
+    19: (4,),
+}
+# How many dock buttons a walk has counted at a rule and a kind that asks for some of them: two spaces need two, and none is there if
+# one is missing.
+DOCKS = {(14, 0): (2,), (14, 5): (1, 2), (16, 0): (0,)}
+# The last level that each walk enters. Only the limit refuses a node below it.
+DEEPEST = {0: 24, 1: 64, 2: 24, 3: 64, 4: 8, 5: 24}
+MOST_NODES = 256  # that a walk without the page visits, with the first one
+SEEN_KEYS = 26  # how many keys a keyboard shows at least. A frame has counted them once it is past the keyboard.
+# The two screens of an iPhone 17, and the edges of any keyboard that is docked there, as `dockingFailure` asks: left, top, right, bottom.
+PANELS = {True: ((0, 874), (0, 402)), False: ((0, 402), (0, 874))}
+BOARD_EDGES = {
+    True: ((0, 110.25), (132.7, 282), (763.75, 874), (394, 402)),
+    False: ((0, 21.1), (230.9, 699.2), (380.9, 402), (799, 874)),
+}
+# The rules that refuse such a node further in, but never as the first one. 5 is what holds the keyboard beside the page of a drag. That
+# and the keyboard by itself have bounds, and the page's own window is the app's frame, before they are walked.
+NEVER_FIRST = {0: (2,), 1: (3,), 3: (3, 8), 5: (2, 19)}
+APP_BOUNDS = {7: [0, 0, 874, 402], 9: [0, 0, 402, 874]}  # of the two typed frames. In any other app nothing is walked.
+# For each guard of a lane whether it names a window, a rule and a node. Guard 2 names a window with its node or neither. Guard 3 is for a
+# lane too near to the keys, and `keys_below` shows that there is none.
+LANE_GUARDS = {
+    1: (False, False, {False}),
+    **dict.fromkeys((4, 12), (True, False, {False})),
+    **dict.fromkeys((5, 6), (True, True, {False, True})),
+    **dict.fromkeys((7, 8, 9, 10), (True, False, {True})),
+    11: (True, True, {True}),
+}
 
 
 def paired(*pairs):
     # Each pair of edges is whole and in order, or absent as a whole.
     return all(low == high == -4097 or -4096 <= low <= high <= 4096 for low, high in pairs)
+
+
+def rectangle(values):
+    # Whole and with a size that can be, or absent as a whole.
+    x, y, width, height = values
+    return set(values) == {-4097} or -4096 <= min(x, y) and min(width, height) >= 0 and max(values) <= 4096
+
+
+def walked(node, bounds, rules):
+    # Whether a walk by these rules can have refused this node. Without a rule there is only the node, or nothing. The bounds are None
+    # as long as no line has told them.
+    rule, kind, depth, children, keys, controls, docks, *bits = node
+    absent = bounds is None or set(bounds) == {-4097}
+    return (
+        kind in (rules.get(rule, ()) if rule else range(10))
+        # A key is no dock button, and both are controls.
+        and (keys == controls == docks == 0 if rule == 0 else keys + docks <= controls)
+        and (kind > 0 or depth == children == 0 and not any(bits) and (rule == 0 or absent))
+        # Nothing is counted before the first node, and it is within every limit. A window further in is refused for being there.
+        and (kind == 0 or depth > 0 or controls == 0 and rule != 1)
+        and (kind != 1 or depth == 0 or rule not in (5, 8, 12))
+        # A node without bounds has none to tell.
+        and (rule != 2 or absent)
+        # A part of the page is a bar or has the name of one. It is read as it is, and so is whatever holds one. Only a button is
+        # refused for a name that it does not have. An empty value says nothing.
+        and (rule not in (3, 4) or (kind == 9 or bits[2]) and not bits[7])
+        and (rule != 5 or kind == 5 or any(bits[:4]) or bits[6])
+        and (bounds is None or rectangle(bounds))
+    )
+
+
+def children_fit(role, rule, kind, depth, children):
+    # Whether a node with so many children can come to this rule. A key and a button hold nothing, and that is asked before their names.
+    # A window, a container and a keyboard hold something, but for the third window and for a spacer in the keyboard.
+    if kind in (4, 5) and rule in (5, 8, 9, 10, 14, 18, 20):
+        return children == 0 or role == 4 and rule == 5
+    if kind in (1, 2, 3) and rule in (5, 8, 11, 12, 13):
+        return children > 0 or role == 4 or (role, rule, kind) == (0, 5, 2)
+    if rule == 7 and (kind == 2 or kind == 3 and role > 0 or kind in (1, 3) and depth == 0):
+        return children == 0
+    # In the keyboard a key and a button have their place, so they are refused only for what they hold.
+    return rule != 7 or role > 0 or kind < 4 or children > 0
+
+
+def names_fit(role, node, *, drag):
+    # Whether a node with these names can come to this rule. All but the first rules come after the names, and a drag asks for them in
+    # the third window alone. A dock button in the keyboard is known by its label even then.
+    rule, kind, depth, _, _, controls, docks, label, title, identifier, hint, value, text, says, _ = node
+    if rule == 10 and role not in (1, 4) and (kind == 4 or kind == 5 and docks == 0) and not label:
+        return False
+    if drag and role != 4 or kind == 0 or rule < 8 or rule == 19 or (rule, kind) == (13, 5):
+        return True
+    if kind in (4, 5):
+        # A value is text. An empty label is a key's space, but no button's.
+        return not hint and value == text and (label or kind == 4)
+    # A container says nothing, and a keyboard at most its name. Only the keyplane may be identified, two levels below the keyboard and
+    # before every key. A frame meets it in the keyboard by itself.
+    plane = role == 0 and kind == 2 and depth == 2 and controls == 0
+    return not (hint or says) and (kind == 3 or not (label or title or identifier and not plane))
+
+
+def upright(values):
+    # A frame of the portrait panel's space as a landscape app has it. Each number was rounded before, so the second can be one off.
+    x, y, width, height = values
+    return [y, 402 - x - width, height, width]
+
+
+def keyboard_edges(wide, detail=None):
+    # The least and the most that each edge of the keyboard can be: left, top, right and bottom. It is docked, whatever its numbers are.
+    # RWKEY has it twice, live and from a tree, and each number was rounded by itself. Both are one keyboard, so where they differ the
+    # edge is at the half between them. The harness allows less between them than the thousandth here.
+    edges = BOARD_EDGES[wide]
+    if not detail:
+        return edges
+    keys, shot = detail[-12:-8], detail[-8:-4]
+    turned = wide and not near(shot, keys)
+    shot = upright(shot) if turned else shot
+    found = []
+    for axis in (0, 1):
+        at, size, seen, other = keys[axis], keys[axis + 2], shot[axis], shot[axis + 2]
+        short, long = max(size - 0.5, other - 0.501), min(size + 0.499, other + 0.501)
+        (least, most), (low, high) = edges[axis], edges[axis + 2]
+        least, most = max(least, at - 0.5), min(most, at + 0.499)
+        if turned and axis == 1:
+            # In the panel's space this is where the frame begins, so it is the bottom that was rounded.
+            low, high = max(low, seen + other - 0.501), min(high, seen + other + 0.501)
+        else:
+            least, most = max(least, seen - 0.501), min(most, seen + 0.501)
+        low, high = max(low, least + short), min(high, most + long)
+        found.append(((max(least, low - long), min(most, high - short)), (low, high)))
+    return [*(start for start, _ in found), *(end for _, end in found)]
+
+
+def keys_below(lane):
+    # The least top that the keys can have under this lane. Of the free page, which ends there at the latest, a lane leaves 18 parts in
+    # 100 above itself and as many below, so it has 64 at most.
+    _, top, bottom = lane
+    return bottom - 0.5 + (bottom - top - 1) * 18 / 64
+
+
+def boxed(box, turned):
+    # A box of the app, as its left and right and its top and bottom, in the space in which a node was read.
+    across, down = box
+    return ((402 - down[1], 402 - down[0]), across) if turned else box
+
+
+def lies(values, box, *, turned=False, surely=False):
+    # Whether a frame can lie in this box, or does whatever it was. Each of its four numbers was rounded by itself, and one without a
+    # width or a height lies in none.
+    return all(
+        size > 0 and start <= at - 0.5 and at + size + 1 <= end
+        if surely
+        else start < at + 0.5 and max(start, at - 0.5) + size - 0.5 <= end
+        for at, size, (start, end) in zip(values[:2], values[2:], boxed(box, turned), strict=True)
+    )
+
+
+def overlaps(values, box, *, turned=False, surely=False):
+    # Whether a frame can have some area in this box, or has it whatever it was.
+    return all(
+        size > 0 and low + 0.5 <= end and low + size - 1 >= start
+        if surely
+        else start < end and low - 0.5 < end and low + size + 1 > start
+        for low, size, (start, end) in zip(values[:2], values[2:], boxed(box, turned), strict=True)
+    )
+
+
+def crosses(values, lane, *, turned):
+    # Whether this node can be the one across a lane, which is six points wide and goes on for three at each end. As it was read that is
+    # asked first, so one that is turned does not lie across it so. A bound beyond 4096 points takes the others out of the line, and
+    # then the node may be anywhere. What is turned lies in the panel and has them all.
+    at, top, bottom = lane
+    most, least = (((at - n, at + n), (top - n, bottom + n)) for n in (3.5, 2.5))
+    if turned:
+        return (
+            lies(values, PANELS[False])
+            and overlaps(values, most, turned=True)
+            and not overlaps(values, least, surely=True)
+        )
+    return set(values) == {-4097} or overlaps(values, most)
+
+
+def keyed(values, board, *, turned):
+    # Whether a frame can lie among the keys.
+    left, top, right, bottom = board
+    return lies(values, ((left[0], right[1]), (top[0], bottom[1])), turned=turned)
+
+
+def placed(role, node, bounds, board, *, wide, inside):
+    # Whether a node can have these bounds at its rule, which comes after the questions about its place that it has passed. `inside` is
+    # whether it can be in the keyboard.
+    rule, kind, _, children, _, controls, docks = node[:7]
+    turned = node[-1]
+    left, top, right, bottom = board
+    large = rule == 9 and min(bounds[2:]) > 0
+
+    def strips(*, surely=False):
+        # Beside the keys down to the bottom, or below them in portrait.
+        rows = top[surely], PANELS[wide][1][1]
+        gutters = [((0, left[not surely]), rows), ((right[surely], 874), rows)]
+        return gutters if wide else [((0, 402), (bottom[surely], 874))]
+
+    def stripped(*, surely=False):
+        return any(lies(bounds, box, turned=turned, surely=surely) for box in strips(surely=surely))
+
+    if (
+        rule in (18, 20)
+        or large
+        or (rule, kind) == (10, 4)
+        or (rule, kind) == (12, 2)
+        and (role == 0 or controls > docks)
+    ):
+        width, height = bounds[2:] if not turned else bounds[:1:-1]
+        small = width + 0.5 <= 0.6 * (right[0] - left[1]) and height + 0.5 <= (bottom[0] - top[1]) / 3
+        return keyed(bounds, board, turned=turned) and not (large and small)
+    if kind == 5 and rule in (5, 8, 9, 10, 14):
+        # It was in a strip, at most 80 points wide and high, unless it is in the keyboard.
+        beside = max(bounds[2:]) <= 80 and stripped()
+        return beside or inside
+    if kind == 5 and (rule == 13 or rule == 7 and children == 0):
+        return max(bounds[2:]) >= 80 or not stripped(surely=True)
+    if (rule, kind) == (13, 2):
+        # It holds a dock button that has passed, so a part of it is in a strip, but not all.
+        if stripped(surely=True) or not any(overlaps(bounds, box, turned=turned) for box in strips()):
+            return False
+    return rule not in (11, 12, 13) or kind > 3 or lies(bounds, PANELS[wide], turned=turned)
+
+
+def window_walked(role, node, bounds, *, wide, drag=False, third=None, handed=range(3), board=None):
+    # Whether the walk of a window with this role can have refused this node, or that of the keyboard by itself. `third` is whether a
+    # window beside the page and the keyboard was walked before, if that is known. `handed` is how many dock buttons the windows before
+    # this one can have handed on, and `board` the edges of the keyboard. A portrait screen has one space, so nothing in it is turned or
+    # differs in space. A landscape keyboard reaches the bottom, so it needs no dock.
+    rule, kind, depth, children, keys, controls, docks = node[:7]
+    inner = controls - docks
+    board = board or keyboard_edges(wide)
+    # These rules come after the key or the button has been counted, and so does the size of one that can be seen.
+    large = rule == 9 and bounds is not None and min(bounds[2:]) > 0
+    own = rule in (10, 18, 20) or large
+    # A key that has come past its type is in the keyboard, and so is a button too large for one. So is a dock button where none is
+    # counted beside the keys, and what leads to nothing although the keyboard has something to count.
+    within = kind == 4 and rule > 7 or large or (rule, kind, docks) == (10, 5, 0) or rule == 12 and inner > 0
+    # Whether it can be in the keyboard. Once that has passed by itself, only a limit and a dock button are refused there.
+    inside = role == 0 or (
+        role not in (1, 4) and depth > (role != 5 or docks > 0) and (rule in (1, 10) or drag and rule not in (11, 13))
+    )
+    if (rule, kind) == (10, 5):
+        # There it is counted as no dock button, is known by its label, and lies among the keys.
+        inside = inside and inner > keys and docks < 3 and node[7] == 1
+        inside = inside and (bounds is None or keyed(bounds, board, turned=node[-1]))
+    # A limit that is not the depth. The nodes run out in the keyboard or after it, and the page's window has more than it can need.
+    spent = rule == 1 and depth <= DEEPEST[role]
+    # How many nodes have been visited at least: each control, this node and what holds it. Beside them there is the keyboard itself once
+    # it is over, or what led to nothing. In the page's window only the keyboard has a limit, which it has kept by itself.
+    if role == 3:
+        visits = inner + 1 + (rule == 1 and keys < SEEN_KEYS)
+    elif kind == 0:
+        visits = controls + 1 + (role == 2 or docks > 0)
+    else:
+        visits = controls - own + depth + (rule != 1) + (inner > 0 and not inside) + children * (rule == 12)
+    if role in (1, 4):
+        # Without a keyboard there are only dock buttons to count.
+        counted = inner == 0
+    elif role == 0:
+        counted = docks == 0 and inside
+    elif drag:
+        # The first node is the window or, beside the page, maybe the keyboard. Then nothing is beside it, and it can lead to nothing.
+        counted = depth > 1 or (not within or role == 5 and docks == 0) and (rule != 15 or role == 5 or controls > 0)
+    else:
+        # A node beside the keyboard comes before all of it or after all of it, and the end of the window after it.
+        beside = not within and (keys >= SEEN_KEYS or kind > 0 and inner == 0 and not spent)
+        # One in it is refused for a limit, or for a place that another button beside the keys or in the third window has taken.
+        taken = rule == 10 and inside and (docks > 0 or handed[-1] > 0)
+        counted = beside or depth > 1 and (taken or rule == 1 and kind in (2, 4, 5))
+    return bool(
+        walked(node, bounds, DRAG_RULES if drag and role != 4 else WALK_RULES[role])
+        and counted
+        and docks in DOCKS.get((rule, kind), range(4))
+        and (not own or (keys if kind == 4 else (inner if large else controls) - keys) > 0)
+        # The one keyboard is refused before anything in it is counted. Only by itself can it hold another one.
+        and (kind != 3 or role == 0 or inner == 0)
+        # One dock button is never too many, and two that have passed never are. Those handed on are counted with them. A third one is
+        # refused as itself and ends the walk, so no container and no whole window ever has it.
+        and (rule != 10 or kind == 0 or controls + handed[-1] > 1)
+        and docks - ((rule, kind) == (10, 5)) + handed[0] <= 2
+        # No button beside the keys has passed if one is missing there. The gap below them is more than 8 points high then, and an edge
+        # within a hundredth of a pixel's is at that one.
+        and (rule != 16 or handed[0] == 0 and board[3][0] < 874 - 8.01)
+        # A plane is over once it held a control, and the one that comes after it counts too.
+        and (rule != 18 or inner > 1)
+        # Beside the keyboard each child that has passed held a dock button. Only the keyboard can pass without any control.
+        and ((rule, kind) != (13, 2) or children <= docks)
+        and (rule != 12 or not drag or role == 4 or kind == 2 and inside or children == 1)
+        # A point has no size.
+        and (rule != 19 or bounds is None or max(bounds[2:]) <= 0)
+        # What a container of the last level holds is past the limit, so the container itself is not asked where it leads.
+        and depth <= DEEPEST[role] + (rule == 1) - (rule in (12, 13) and kind < 3)
+        and not (spent and (role in (1, 3) or role > 0 and kind == 3))
+        and visits <= MOST_NODES
+        and children_fit(role, rule, kind, depth, children)
+        and names_fit(role, node, drag=drag)
+        and (kind == 0 or bounds is None or placed(role, node, bounds, board, wide=wide, inside=inside))
+        # Beside a third window no window is in another one.
+        and (kind != 1 or role != 4 and not third or depth == 0 and role != 5)
+        # Nothing shows that the page's window was read in another space, and a window that holds the page as well is read as it is. The
+        # first node is turned only if that puts it into the app. Without bounds a node has only the space of what holds it.
+        and (not node[-1] or wide and role != 1 and (rule not in (2, 8) or depth > (role == 3 and rule == 2)))
+        and rule != (16 if wide else 14)
+    )
+
+
+def first_fits(role, node, values, app=None):
+    # Whether a walk can have refused its first node, if this is that one. Only the third window can hold nothing.
+    rule, kind, depth, children = node[:4]
+    turned = node[-1]
+    if kind == 0 or depth > 0:
+        # A keyboard in the keyboard is refused for being there. With two of them nothing is read in the panel's space.
+        return kind != 3 or role > 0 or rule in (1, 2, 7) and not turned
+    if rule in NEVER_FIRST.get(role, ()):
+        return False
+    if role in (0, 5):
+        return (role == 5 or kind == 3) and (children > 0 or (rule, kind) == (7, 3))
+    fits = kind == 1 and not (turned and role in (1, 3))
+    fits = fits and (children == 0 if rule == 12 and role == 4 else children > 0 or role == 4)
+    if not fits or app is None:
+        return fits
+    # The app's frame as it is or, if it was read in the panel's space, as it is there.
+    x, y, width, height = app if not turned else [*app[:2], app[3], app[2]]
+    if role in (1, 3) or role == 4 and (rule == 12 or turned):
+        return values == [x, y, width, height]
+    if rule == 8 and role == 2:
+        # Outside the app on one side, or without a size. Less than half a point of that is not in whole numbers.
+        return min(values[:2]) <= 0 or sum(values[::2]) >= width or sum(values[1::2]) >= height or min(values[2:]) == 0
+    return (
+        not turned
+        or x <= values[0] <= sum(values[::2]) <= width + 1
+        and y <= values[1] <= sum(values[1::2]) <= height + 1
+    )
 
 
 def send_failure(line):
@@ -1411,46 +1832,245 @@ def send_failure(line):
 
 def keyboard_node(line):
     # Which rule of the keyboard walk refused which kind of node. Counts and attribute bits only, never a value.
-    if not re.fullmatch(rf"RWNODE:[79]:[23]:(?:[1-9]|1[0-8]):[0-9](?::{COUNT}){{5}}:[01]{{8}}", line):
+    if not re.fullmatch(rf"RWNODE:[79]:[23]:{WALK}", line):
         return None
     *numbers, bits = line.split(":")[1:]
-    return [*map(int, numbers), *map(int, bits)]
+    data = [*map(int, numbers), *map(int, bits)]
+    # Some walk can have ended so. Which one it was, and the bounds of its node, are in RWKEY.
+    return data if data[2] > 0 and any(node_fits(data[0], roles, data[2:]) for roles in WALK_CODES.values()) else None
+
+
+def keyboard_fits(ordinal, values):
+    # Whether RWKEY can come with a walk. That begins only once the app has its size, the keyboard is docked there, and its snapshot is the
+    # same, as it was read or turned out of the panel's space.
+    app, keys, shot = values[:4], values[4:8], values[8:12]
+    wide = ordinal == 7
+    return (
+        app == APP_BOUNDS[ordinal] and docked(wide, keys) and (near(shot, keys) or wide and near(upright(shot), keys))
+    )
+
+
+def docked(wide, keys):
+    # Whether this can be the frame of a docked keyboard, as `dockingFailure` asks.
+    across, down = PANELS[wide]
+    x, y, width, height = keys
+    return (
+        lies(keys, (across, down))
+        and y + height + 1 > down[1] - (8 if wide else 75)
+        and abs(2 * x + width - across[1]) <= 3
+        and width + 0.5 > across[1] * (0.75 if wide else 0.9)
+        and max(120, 0.2 * down[1]) - 0.5 < height <= 0.65 * down[1] + 0.5
+    )
+
+
+def near(one, other):
+    # Whether two frames can be one, which was rounded twice.
+    return all(abs(a - b) <= 1 for a, b in zip(one, other, strict=True))
+
+
+def snapshot_fits(role, node, bounds, detail):
+    # Whether this node can be in the keyboard's tree that RWKEY tells of, or in its window. That keyboard is the first one there, and
+    # nothing is turned if it is as it is given. Beside the page RWKEY has an earlier tree. A container that has come past the names
+    # with an identifier is the keyplane, and that one is as large as the keyboard.
+    keys, shot = detail[-12:-8], detail[-8:-4]
+    itself = node[1] == 3 and (role == 2 or node[2] == 0)
+    if (
+        role == 0
+        and node[0] > 7
+        and node[1] == 2
+        and node[9]
+        and not near(upright(bounds) if node[-1] else bounds, keys)
+    ):
+        return False
+    return role not in (0, 2) or not (itself and bounds != shot or node[-1] and near(shot, keys))
+
+
+def node_fits(ordinal, roles, node, detail=None):
+    # Whether the walk of the keyboard by itself (0) or of a window with one of these roles can have refused this node, whose bounds are
+    # the last ones of RWKEY. Nothing has handed dock buttons on to the keyboard by itself, and what has to a window is not told here.
+    bounds, wide = detail and detail[-4:], ordinal == 7
+    board = keyboard_edges(wide, detail)
+    return any(
+        window_walked(role, node, bounds, wide=wide, handed=range(3 if role else 1), board=board)
+        and first_fits(role, node, bounds, APP_BOUNDS[ordinal] if detail else None)
+        and (not detail or snapshot_fits(role, node, bounds, detail))
+        for role in roles
+    )
 
 
 def keyboard_census(line):
-    # Every node of a refused keyboard, up to 64 in tree order: a digit for its kind and one for what speaks against it.
-    # Only a key or a button can have a wrong place or a wrong name, and only a container can hold text it may not.
-    if not re.fullmatch(r"RWBOARD:[79]:[23]:[1-9][0-9]{0,2}:(?:[45][0-57-9]|[1-36-9][02-6]){1,64}", line):
+    # Every node of a refused keyboard, up to 64 in tree order. Four digits each: its kind, what speaks against its
+    # attributes, what its bounds are, and its depth. Only a key or a button can have a wrong name or be too large, only a
+    # container can hold text that it may not, and any other kind is refused for its kind alone.
+    if not re.fullmatch(
+        r"RWBOARD:[79]:[23]:[1-9][0-9]{0,2}:(?:(?:[45][02-57-9][0-7]|2[02-6][0-57]|[136-9]2[0-57])[1-9]){1,64}", line
+    ):
         return None
     ordinal, stage, total, nodes = line.split(":")[1:]
-    return [int(ordinal), int(stage), int(total), nodes] if len(nodes) == 2 * min(int(total), 64) else None
+    # The tree is told level by level, and none can be left out.
+    levels = [1, *map(int, nodes[3::4])]
+    whole = len(nodes) == 4 * min(int(total), 64) and levels[1] == 1
+    if not whole or any(after - before not in (0, 1) for before, after in zip(levels, levels[1:], strict=False)):
+        return None
+    return [int(ordinal), int(stage), int(total), nodes]
 
 
 def lane_refusal(line):
-    # Which guard refused a Send drag as window identity, and what it saw: windows, roots and the root at fault, a node
-    # as in RWNODE with rule 0 where no walk of a keyboard refused it, its bounds as read, and the lane.
-    small = r"(?:0|[1-9][0-9]?)"
+    # Which guard refused Send as window identity, and what it saw: windows, roots and the root at fault, a node as in
+    # RWNODE with rule 0 where no walk refused it, its bounds as read, and the lane. Send is accepted under the same guards
+    # as it is dragged, and then there is no lane.
     if not re.fullmatch(
-        rf"RWLANE:6:(?:[1-9]|10)(?::{small}){{3}}:(?:0|[1-9]|1[0-8]):[0-9](?::{COUNT}){{5}}:[01]{{8}}:"
-        rf"{COORDINATE}(?:,{COORDINATE}){{6}}",
+        rf"RWLANE:6:(?:[124-9]|1[0-2])(?::{SMALL}){{3}}:{WALK}:{COORDINATE}(?:,{COORDINATE}){{6}}",
         line,
     ):
         return None
     *numbers, bits, tail = line.split(":")[2:]
-    guard, windows, roots, root, rule = map(int, numbers[:5])
-    x, y, width, height, at, top, bottom = values = list(map(int, tail.split(",")))
-    absent = {-4097}
+    guard, windows, roots, root, *node = [*map(int, numbers), *map(int, bits)]
+    values = list(map(int, tail.split(",")))
+    lane = at, top, bottom = values[4:]
+    rule, kind = node[:2]
+    named, ruled, nodes = LANE_GUARDS.get(guard, (root > 0, False, {root > 0}))
+    absent = set(lane) == {-4097}
+    # The app has one page and one keyboard. If no window has the page, or the page's own window is the only one and has no
+    # keyboard, then a child that is no window holds what is missing.
+    other = roots == 99 or roots > windows
+    if guard == 1 and not other or guard == 2 and root == 0 and not (windows == 1 and other):
+        return None
+    # A keyboard inside the page, or beside it, is in the page's window, and then only one more window can be there.
+    if guard in (6, 7) and windows > 2:
+        return None
+    # The page is a scroll by its type and its name. The one keyboard is never a node that a drag has to keep clear of. Only
+    # the last of these guards reads a node as turned.
+    depth, children, turned = node[2], node[3], node[-1]
+    if guard == 7 and not (kind == 8 and depth and children and node[9] and not turned):
+        return None
+    if guard in (8, 9, 10) and (kind == 3 or turned != (guard == 10) or guard == 8 and set(values[:4]) != {-4097}):
+        return None
+    # Every drag is made in landscape. A keyboard beside the page is walked by the same rules as one in its own window.
+    role, third = {5: (2, windows > 2), 6: (5, windows > 1), 11: (4, None)}.get(guard, (None, None))
+    # A lane is at least 32 points long, and the keyboard with its dock buttons is below it.
+    left, (least, most), *others = BOARD_EDGES[True]
+    board = [left, (max(least, keys_below(lane)), most), *others]
     if not (
         max(windows, root) <= roots
-        and (guard == 2) == (windows not in (1, 2) and guard != 1)
-        # Two guards look at no single root, and one may not find it. Two walk a keyboard, and only those have a rule.
-        and (guard == 2 or (root > 0) == (guard > 3))
-        and (rule > 0) == (guard in (5, 6))
-        and (set(values[:4]) == absent or -4096 <= min(x, y) and min(width, height) >= 0 and max(values[:4]) <= 4096)
-        and (set(values[4:]) == absent if guard == 1 else 0 <= at <= 4096 and 0 <= top < bottom <= 4096)
+        and (root > 0, rule > 0) == (named, ruled)
+        and (kind > 0) in nodes
+        # The page, the keyboard and one more window. Any other number has ended at one of the first two guards. Three
+        # guards look at a window without the page, and then there are two.
+        and (guard == 1 or windows > (guard in (5, 11, 12)))
+        and (guard in (1, 2) or windows <= 3)
+        and (
+            window_walked(
+                role, node, values[:4], wide=True, drag=True, third=third, handed=range(3 if third else 1), board=board
+            )
+            if role
+            else walked(node, values[:4], {})
+        )
+        # Only beside the page can a walk begin at something else than a window.
+        and (not role or first_fits(role, node, values[:4]))
+        and (guard not in (1, 2) or root > 0 or set(values[:4]) == {-4097})
+        and (guard != 2 or root == 0 or kind == 1)
+        # Two guards need a lane, for a node that lies across it, and only the first one never has any.
+        and (absent or guard != 1)
+        and (
+            absent and guard not in (9, 10) or 0 <= at <= 4096 and 0 <= top <= bottom - 32 and keys_below(lane) <= most
+        )
+        and (guard not in (9, 10) or crosses(values[:4], lane, turned=guard == 10))
     ):
         return None
-    return [*map(int, numbers), *map(int, bits), *values]
+    return [guard, windows, roots, root, *node, *values]
+
+
+def window_roles(line):
+    # The windows of a refused frame, or of a refused Send at stage 0: how many, what each of the first four holds, which
+    # one was at fault, its first node that was, and that node's bounds.
+    if not re.fullmatch(
+        rf"RWROOT:(?:6:0|[1-9]:[23]):{SMALL}:[0-6]{{4}}:{SMALL}:{WALK}:{COORDINATE}(?:,{COORDINATE}){{3}}", line
+    ):
+        return None
+    case, stage, windows, roles, index, *numbers, bits, tail = line.split(":")[1:]
+    case, stage, windows, index = map(int, (case, stage, windows, index))
+    roles = list(map(int, roles))
+    node = [*map(int, numbers), *map(int, bits)]
+    values = list(map(int, tail.split(",")))
+    shown = min(windows, 4)
+    row = [stage, windows, *roles, index, *node, *values]
+    if not (
+        0 not in roles[:shown]
+        and not any(roles[shown:])
+        and (6 not in roles or stage > 0)
+        and (window_reasons(case, row) if index else not any(node) and set(values) == {-4097})
+    ):
+        return None
+    return [case, *row]
+
+
+def window_reasons(case, row, detail=None):
+    # The reasons with which a frame can have refused these windows, or the one that this line names. They are 14 and 15, the
+    # only ones that RWROOT explains, and there is none if no walk names that window. At stage 0 the reason is Send's, and
+    # anything but an empty set will do. `detail` is what RWKEY says of the same refusal, if it is told.
+    stage, windows, *roles = row[:6]
+    index, *node = row[6:-4]
+    values = row[-4:]
+    shown = min(windows, 4)
+    typing = stage == 0 or case in (7, 9)
+    # Only an editing screen may have a third window.
+    counted = windows <= (3 if typing else 2)
+    if not index:
+        # Reason 14 names no window for their number, for one that cannot be read and for a page or a keyboard that is missing,
+        # so it can come with any windows and with none. Reason 15 comes once their number has passed, at one that has been read
+        # or after all of them. Those before it have passed too, and only an editing screen has a keyboard in them, and one.
+        read = [role for role in roles[:shown] if role != 6]
+        passed = sum(role in (2, 3) for role in read[:-1]) <= typing
+        return {14, 15} if counted and read and roles[: len(read)] == read and passed else {14}
+    # A window is named only once their number has passed.
+    role = roles[index - 1] if counted and index <= windows else 0
+    # The windows are judged in their order, and each one before this has passed. So there are not two keyboards up to it, nor two
+    # pages once it is walked. Nothing has been asked of those after it.
+    boards, pages = (sum(seen in kinds for seen in roles[:index]) for kinds in ((2, 3), (1, 3)))
+    # Its frame may differ from the live one before anything in it is judged, and then no later window has been read. Its own
+    # keyboard has not been counted, and only a third window can be empty.
+    moved = (
+        role > 0
+        and stage > 0
+        and node[:7] == [8, 1, 0, node[3], 0, 0, 0]
+        and node[-1] == 0
+        and (node[3] > 0 or role == 4)
+        and 6 not in roles[:index]
+        and boards - (role in (2, 3)) <= typing
+        and set(roles[index:shown]) <= {6}
+        and rectangle(values)
+    )
+    # A walk needs every window's role. One beside the page and the keyboard is walked only if there is one of each, and a
+    # drag walks no window with the page in it.
+    usual = ([1, 2], [1, 2, 4], [3, 4]) if stage == 0 else ([1, 2, 4], [3, 4])
+    # The third window and the keyboard's own hand on the dock buttons that have passed there, and the page's own none. In portrait the
+    # keyboard's has passed only with one of them if the gap below the keys needs it.
+    wide = case != 9
+    board = keyboard_edges(wide, detail)
+    before = [4] * (role != 4 and 4 in roles) + [2] * (role == 1 and 2 in roles[: index - 1])
+    handed = range(int(2 in before and not wide and board[3][1] < 874 - 8.001), 3 if before else 1)
+    judged = (
+        typing
+        and role in ((2, 4) if stage == 0 else (1, 2, 3, 4))
+        and 6 not in roles
+        and (stage > 0 and 4 not in roles or sorted(roles[:shown]) in usual)
+        and max(boards, pages) <= 1
+        and 5 not in roles[:index]
+        and node[0] > 0
+        and first_fits(role, node, values, APP_BOUNDS.get(case) if stage else None)
+        and window_walked(role, node, values, wide=wide, drag=stage == 0, third=4 in roles, handed=handed, board=board)
+        and (not detail or snapshot_fits(role, node, values, detail))
+    )
+    return ({14} if moved else set()) | ({14 if role == 4 else 15} if judged else set())
+
+
+def root_fits(ordinal, refusal, root, detail, node):
+    # Whether RWROOT tells of the same refusal of a frame as RWCAP, and as RWKEY and RWNODE if they are told. With reason 15 those
+    # two come with each window that is named, and they give the same bounds and the same node.
+    if root[0] != refusal[0] or refusal[1] not in window_reasons(ordinal, root, detail):
+        return False
+    return not detail or (root[6] > 0 and detail[-4:] == root[-4:] and (not node or node[1:] == root[7:-4]))
 
 
 def reveal_failure(line):
@@ -1470,7 +2090,9 @@ def reveal_failure(line):
 
 def reveal_history(line):
     # Every look of the same reveal since its last drag: how the last one ended, the milliseconds before the first look,
-    # of the first look and of the longest, sixteen counts by end, five counts of scrolls, and the last whole look.
+    # of the first look and of the longest, sixteen counts by end, five counts of scrolls in the last look's tree, and the
+    # last whole look. A look that the deadline cut short has no count. If it was the only one, the first time still ends
+    # where it began, and the longest time is its own.
     if not re.fullmatch(
         r"RWLOOK:[1-9]:[1-9][0-9]{0,3}:[0-6]:[0-2]:(?:[0-9]|1[0-5]):"
         rf"{MILLISECONDS}(?:,{MILLISECONDS}){{2}}:{COUNT}(?:,{COUNT}){{15}}:{COUNT}(?:,{COUNT}){{4}}:"
@@ -1479,18 +2101,268 @@ def reveal_history(line):
     ):
         return None
     *numbers, times, ends, scrolls, known = [list(map(int, part.split(","))) for part in line.split(":")[1:]]
-    last = numbers[4][0]
+    swipes, again, last = (n[0] for n in numbers[2:])
+    # A look without a tree has no scrolls. One that ended for two of them has two, and one that came further has one. A
+    # second or a third try may have had no time for a look. It then has none either, after a whole one.
+    least = {0: 0 if again or not any(ends) else 1, 1: 0, 2: 0, 3: 0, 4: 2}.get(last, 1)
     if not (
         times[1] <= times[2]
-        and (ends[last] > 0 or last == 0 and not any(ends) and times[2] == 0)
+        # A later try comes after a look that saw everything. A drag begins the looks anew, and the tries go on.
+        and (any(ends) or not again or swipes)
+        and (ends[last] > 0 or last == 0 and not any(ends) and times[1] == 0)
         and max(scrolls) <= 99
+        and (sum(scrolls) >= least if any(ends) and last not in (1, 2) else not any(scrolls))
         # A whole look has a step, and without one there is nothing to show.
         and (known[1] > 0) == (ends[0] > 0)
-        and (known[1] > 0 or known == [0, 0, *[-4097] * 4])
+        and (known[2] < known[3] if known[1] else known == [0, 0, *[-4097] * 4])
+        # It keeps what it showed through every later try. A row that is not there has no place, and one that is ready or waits for a hit
+        # has one. Any other may be too far away to tell.
+        and (known[4] == -4097 if known[1] == 5 else known[4] != -4097 or known[1] not in (1, 2))
         and paired(known[2:4], known[4:])
     ):
         return None
     return [*(n[0] for n in numbers), *times, *ends, *scrolls, *known]
+
+
+def page_rival(line):
+    # The scroll that spoke against the page: how the search ended, the windows and which of them holds the scroll, where
+    # it is from the page, whose name it has, its bounds, and what it holds by kind.
+    if not re.fullmatch(
+        rf"RWPAGE:[1-9]:[1-9][0-9]{{0,3}}:[345](?::{SMALL}){{2}}:[0-6]:[0-3]:"
+        rf"{COORDINATE}(?:,{COORDINATE}){{3}}:{SMALL}(?:,{SMALL}){{5}}",
+        line,
+    ):
+        return None
+    *numbers, bounds, held = line.split(":")[1:]
+    numbers = list(map(int, numbers))
+    case, _, end, windows, index, spot, name = numbers
+    bounds, held = (list(map(int, part.split(","))) for part in (bounds, held))
+    # A tree without any scroll has nothing to show. Without a page by name there is no place from it, and only of two
+    # scrolls can one be beside the page.
+    empty = name == 0
+    if not (
+        index <= windows
+        and rectangle(bounds)
+        and (not empty or end == 3 and index == spot == 0 and set(bounds) == {-4097} and not any(held))
+        and (spot == 0 if end != 4 else (spot > 0 or name > 1))
+        and (end != 5 or name < 3)
+        # One page that has a page's name is the wrong one only for a caller who named another.
+        and (end != 3 or name != 1 or case in SCOPED_CASES)
+        and (index > 0 if spot in (1, 2, 3) else index == 0 if spot == 6 else True)
+        and (spot != 3 or windows > 1)
+    ):
+        return None
+    return [*numbers, *bounds, *held]
+
+
+def last_drag(line):
+    # The last drag of an ordinary reveal: its way, its lane, the controls that the lane avoided, the row's edges before
+    # it, and the lane of a drag that brought nothing closer. The next lane is at least a target's width away from that.
+    if not re.fullmatch(
+        rf"RWDRAG:[1-9]:[1-9][0-9]{{0,3}}:[1-6]:[12]:(?:{COORDINATE},){{3}}{COUNT}(?:,{COORDINATE}){{3}}", line
+    ):
+        return None
+    *numbers, tail = line.split(":")[1:]
+    numbers, values = list(map(int, numbers)), list(map(int, tail.split(",")))
+    at, top, bottom, _, *before, failed = values
+    if not (
+        0 <= at <= 4096
+        and 0 <= top < bottom <= 4096
+        and paired(before)
+        and (failed in (-4097, at) or numbers[2] > 1 and 0 <= failed <= 4096 and abs(at - failed) >= 43)
+    ):
+        return None
+    return [*numbers, *values]
+
+
+def lane_fits(send, lane):
+    # Whether RWSEND and RWLANE can tell of one refusal. Every guard comes after a tree with one Send and one keyboard, and
+    # all but the first after Send was found enabled. Send is judged without a lane only once a live hit has reached it. A
+    # third window that no hit went through stops a drag and nothing else.
+    reason, _, present, hittable, enabled, keyboard = send[:6]
+    guard, dragged = lane[0], lane[-1] != -4097
+    if not (reason == LANE_CODE and present and keyboard):
+        return False
+    if guard == 12:
+        return dragged and enabled and not hittable
+    # A drag asks for a hit only through a third window, and then there is at least one window beside the page's.
+    return guard == 1 or enabled and (lane[1] > 1 if dragged and hittable else dragged or hittable)
+
+
+def windows_fit(send, lane, root):
+    # Whether RWLANE and RWROOT can tell of one refusal. RWLANE numbers all children of the app, and RWROOT only its windows,
+    # so a window can come later among the children, by no more than there are others. Of Send's tree each of the page and the
+    # keyboard is known to be there once. If all windows are shown and one of the two is in none of them, another child has it.
+    guard, windows, children, place = lane[:4]
+    count, roles, index = root[1], root[2:6], root[6]
+    if count != windows or (root[7:] != lane[4:23] if guard in WALK_GUARDS else index):
+        return False
+    shown = roles[: min(windows, 4)]
+    seats = {role: at for at, role in reversed(list(enumerate(shown, 1)))}
+    pages, boards = (sum(role in kinds for role in shown) for kinds in ((1, 3), (2, 3)))
+    if pages > 1 or boards > 1 or not set(shown) <= {1, 2, 3, 4}:
+        return False
+    if windows <= 4 and not (pages and boards) and children <= windows:
+        return False
+    # A drag asks for a hit only through a third window.
+    if lane[-1] != -4097 and send[3] and 4 not in shown:
+        return False
+
+    def sits(seat):
+        return seat is not None and seat <= place and (children == 99 or place - seat <= children - windows)
+
+    page = seats.get(1, seats.get(3))
+    if guard == 1:
+        return page is None
+    if guard == 2:
+        # The first window that is neither is named if there is one. With five windows one of the four that are shown is.
+        if windows <= 4 and (page is None or sorted(shown) in ([1, 2], [3])):
+            return False
+        return sits(seats[4]) if 4 in seats else place == 0
+    if sorted(shown) not in ([1, 2], [3], [1, 2, 4], [3, 4]):
+        return False
+    if guard in WALK_GUARDS:
+        return shown[index - 1] == WALK_GUARDS[guard] and sits(index)
+    if guard in (8, 9, 10) and children > windows:
+        return True  # It can be a child that is no window.
+    return {4: sits(page), 12: sits(seats.get(4))}.get(guard, sits(seats.get(3) if guard in (6, 7) else page))
+
+
+def elapsed(*times):
+    # Each time is cut to whole milliseconds by itself, and so is a sum. So a sum can be one more than this.
+    return min(sum(times), LONGEST_TIME)
+
+
+def look_fits(case, row, look):
+    # Whether RWROW and RWLOOK can tell of one reveal. Both come from one trace: the same caller, drags, second tries and number of
+    # looks, a row that shows what the last look saw, an end that leads to this refusal, and times in their order.
+    code, swipes, again, shown = row[1:5]
+    looks, waited = row[-2:]
+    end, opening, _, longest = look[3:7]
+    counts, scrolls = look[LOOK_COUNTS], look[LOOK_COUNTS.stop : KNOWN_TIME]
+    _, step, *edges = look[KNOWN_TIME:]
+    if [*look[:3], min(sum(counts), 999)] != [row[0], swipes, again, looks]:
+        return False
+    # The way has turned only once a second drag went the other way.
+    if not step_fits(step, swipes) or row[9] and swipes < 2:
+        return False
+    # Each try and each look begins with nothing seen, and one that ends early leaves it so. Only the free part of the page and
+    # the keyboard are known if one of those had no shape.
+    bare = shown == 6 and not any(row[5:9]) and set(row[12:14]) == {-4097} and row[16] == 0
+    blank = bare and set(row[10:16]) == {-4097}
+    if not any(counts):
+        # Only the deadline can come before the first look has ended. Then the wait for the row took all of the time, up to its
+        # last moment, or the first look was cut short. That one began in time, and the wait is over when it is.
+        none = opening == waited >= PATIENCE - 1 and not longest
+        cut = opening <= PATIENCE <= waited and elapsed(opening, longest) <= waited <= elapsed(opening, longest, 1)
+        return code == 23 and blank and (none or cut)
+    # A later try that had no time left for a look of its own shows nothing beside the looks of those before it. It is the only one
+    # without a scroll in its line.
+    idle = end == 0 and blank
+    if idle:
+        # A drag that could not be made came before this try, and the last one leaves none to make.
+        seen = code == 23 and waited >= PATIENCE - 1 and not any(scrolls) and swipes < LAST_DRAG
+    elif end == 0:
+        # The last look saw everything, and the row still shows it.
+        seen = any(scrolls) and row[10:14] == edges and decision_fits(case, row, step)
+    else:
+        ends = {v: k for k, v in PAGE_ENDS.items()} | {15: 3}
+        seen = code == ends.get(end, 13) and (blank or bare and end in (10, 11))
+    return seen and counts[15] == (end == 15) and look_times_fit(case, row, look, idle)
+
+
+def step_fits(step, swipes):
+    # Whether a look or a decision can come to this step after so many drags. The last drag leaves no way for a row that is further
+    # away, and nothing has stalled before the first one. Only Send can be too small.
+    if step in (3, 4, 11):
+        return swipes in range(step == 11, LAST_DRAG)
+    return step != 9 and (step != 10 or swipes == LAST_DRAG)
+
+
+def decision_fits(case, row, step):
+    # Whether the last look led to this refusal. It saw everything, and this was its step.
+    code, swipes, _, shown, found, hit, settled, covered = row[1:9]
+    if found != (step != 5) or row[12] != -4097 and not found or step in (1, 2, 5) and hit != (step == 1):
+        return False
+    # A row that rests is covered if no hit reaches it, whatever the decision makes of it then, and no other row is. Without rest
+    # there is no decision, and the refusal is 13. Only a covered row can wait until the time is over.
+    waits = code == 23 and shown == step == 2
+    if covered != (step == 2 and code != 13) or settled != (code != 13) and not waits:
+        return False
+    if shown == step and code in (13, 23):
+        return code == 13 or step != 6
+    # A covered row is dragged inward, or why it cannot be is told. A caller who names the page refuses it as it is.
+    if step == 2 and (shown == step) != (case in SCOPED_CASES):
+        return False
+    if step in (1, 6) or shown != step and shown not in TURNS.get(step, ()) or not step_fits(shown, swipes):
+        return False
+    if shown in STEP_CODES:
+        return code == STEP_CODES[shown]
+    if swipes == LAST_DRAG:
+        return code == 2
+    # A drag stalls before it is made only if another one came before it.
+    return code in DRAG_CODES and (code != 9 or swipes > 0)
+
+
+def look_times_fit(case, row, look, idle):
+    # Whether any run of these looks gives these times. At least one look has ended. `idle` is a last try without one.
+    code, swipes, again, shown = row[1:5]
+    settled, waited = row[7], row[-1]
+    end, opening, first, longest = look[3:7]
+    counts, known, step = look[LOOK_COUNTS], *look[KNOWN_TIME : KNOWN_TIME + 2]
+    made, whole = sum(counts), counts[0]
+    early = elapsed(opening, first)
+    last = known if whole else early
+    # Another try comes only after one that settled on a drag, and that takes two equal looks. So does every refusal but two: a
+    # wait without a decision, and a row that was ready before any drag. A drag begins the looks anew, and the tries go on. A look
+    # that ended after the time settles nothing. It can only leave a row that two looks before it found at rest.
+    # All tries but the last may have come before the last drag. One came after it if this one had no time for a look. So did one if
+    # a drag for a row that is not there stalls and no second turn is why: the lane that failed is known from a look at the row.
+    tries = int(idle or code == 9 and shown == 5 and not row[9]) if swipes else again
+    own = 0 if idle or end else 1 if code == 13 or step == 1 and not swipes else 2 + (known > PATIENCE)
+    rests = tries + (own > 1)
+    if tries > again or whole < 2 * tries + own or rests and known < elapsed(early, rests * REST):
+        return False
+    # If the last whole look was that of a try before this one, it led to a drag. Who names the page drags for no covered row.
+    if tries and (idle or whole == 2 * tries) and (step not in MOVES or step == 2 and case in SCOPED_CASES):
+        return False
+    # Nothing follows a look at a row that is ready before any drag, and only one that ended after the time left it undecided.
+    if step == 1 and not swipes and (known > PATIENCE if code == 23 else known < PATIENCE):
+        return False
+    # The wait ends with the last look, unless the time cut short another one. That one has no count, and it is the longest if it
+    # took longer than all others.
+    cut = waited != known if end == 0 else made == 1 and waited > elapsed(early, 1)
+    cut = not idle and (cut or made == 1 and longest > first)
+    if cut and (waited < PATIENCE or settled or end in (0, 15) and code not in (13, 23)):
+        return False
+    # No look begins after the time. So the first one began in it, and each one that another followed ended in it. Of a last look
+    # that saw everything a wait without a decision can tell later, and a decision at the very end of the time. Both end there, before
+    # the step becomes anything else.
+    final = end == 0 and not idle and not cut
+    late = final and shown == step and code in (13, 23) and (known == PATIENCE or not settled)
+    if opening >= PATIENCE or early >= PATIENCE and (made > 1 or cut) or known >= PATIENCE and not late:
+        return False
+    # If the first look was the only one that saw everything, it ended when the first one did. The last of two is not the first.
+    alone = whole == 1 and made == 1 + (end != 0)
+    if not early <= last <= waited or alone and known > elapsed(early, 1):
+        return False
+    # A look that is in none of the rests and ended after the time began when they were over.
+    apart = final and known >= PATIENCE and own != 2
+    if apart and rests and elapsed(early, rests * REST) >= PATIENCE:
+        return False
+    # One that took longer than the first is another one. It had ended with the last whole look, and then it can be in one of the
+    # rests, or be that look itself. Or it began after that one and in time, and in a try without a count only the end of the
+    # time ended it. One that is cut short may have begun in the very moment in which the time ended.
+    latest = elapsed(PATIENCE, longest, not final and end != 15)
+    if longest > first:
+        inside = elapsed(early, longest, max(rests - 1, 0) * REST)
+        before = known >= inside and not alone
+        if apart:
+            before = inside < PATIENCE or known >= elapsed(early, longest, rests * REST)
+        later = elapsed(last, longest) <= waited <= latest and (not idle or waited >= PATIENCE)
+        if not before and not later:
+            return False
+    return idle or waited <= latest
 
 
 class MarkerStream:
@@ -1507,19 +2379,18 @@ class MarkerStream:
         self.nodes = {}
         self.boards = {}
         self.lanes = {}
+        self.roots = {}
         self.reveals = {}
         self.looks = {}
+        self.pages = {}
+        self.drags = {}
         self.timings = {}
-        self.counts = Counter()
         self.pending = b""
 
-    def record(self, kind, rows, index, values, capacity):
-        if self.counts[kind] > capacity:
-            return
-        self.counts[kind] += 1
-        if self.counts[kind] > capacity:
-            rows.clear()
-        elif (kind, index) in self.seen:
+    def record(self, kind, rows, index, values):
+        # A second line for one index, the same or another, leaves neither to be believed, whichever came first. It says nothing
+        # of any other index. Each form allows only a few of them, so a flood cannot make these two larger.
+        if (kind, index) in self.seen:
             rows.pop(index, None)
         else:
             self.seen.add((kind, index))
@@ -1534,15 +2405,8 @@ class MarkerStream:
             if len(raw) > 512 or b"RW" not in raw:
                 continue
             line = raw.decode(errors="replace").removesuffix("\r")
-            if self.target == UI:
-                prefix = PREFIX.match(line)
-                if re.search(r"RW(?:CAP|SEND|RECT|UI|KEY|NODE|BOARD|LANE|ROW|LOOK|TIME):[0-9]", prefix[0]):
-                    continue
-                line = line[prefix.end() :]
-                if re.match(r"RW(?:KEY|NODE|BOARD|LANE|ROW|LOOK|TIME):", line) and not NUMERIC_PREFIX.fullmatch(
-                    prefix[0]
-                ):
-                    continue
+            if self.target == UI and (line := runner_line(line)) is None:
+                continue
             if self.target == UI and line.startswith("RWSEND:"):
                 if data := send_failure(line):
                     self.send = None if self.seen_send else data
@@ -1552,40 +2416,53 @@ class MarkerStream:
                 if re.fullmatch(r"RWCAP:[1-9]:[1-4]:[1-9][0-9]?", line):
                     ordinal, stage, reason = map(int, line[6:].split(":"))
                     if reason in CAPTURE_CODES[stage] and (reason not in KEYBOARD_CODES or ordinal in (7, 9)):
-                        self.record("capture", self.captures, ordinal, [stage, reason], 9)
+                        self.record("capture", self.captures, ordinal, [stage, reason])
                 continue
             if self.target == UI and line.startswith("RWKEY:"):
                 if re.fullmatch(rf"RWKEY:[79]:[23]:(?:1[15]|3[5-9]|4[0-2]):{COORDINATE}(?:,{COORDINATE}){{15}}", line):
                     _, ordinal, stage, reason, values = line.split(":")
                     coords = list(map(int, values.split(",")))
-                    if all(-4097 <= n <= 4096 for n in coords):
-                        self.record("key", self.keyboards, int(ordinal), [int(stage), int(reason), *coords], 2)
+                    fits = int(reason) not in WALK_CODES or keyboard_fits(int(ordinal), coords)
+                    if all(-4097 <= n <= 4096 for n in coords) and fits:
+                        self.record("key", self.keyboards, int(ordinal), [int(stage), int(reason), *coords])
                 continue
             if self.target == UI and line.startswith("RWNODE:"):
                 if data := keyboard_node(line):
-                    self.record("node", self.nodes, data[0], data[1:], 2)
+                    self.record("node", self.nodes, data[0], data[1:])
                 continue
             if self.target == UI and line.startswith("RWBOARD:"):
                 if data := keyboard_census(line):
-                    self.record("board", self.boards, data[0], data[1:], 2)
+                    self.record("board", self.boards, data[0], data[1:])
                 continue
             if self.target == UI and line.startswith("RWLANE:"):
                 if data := lane_refusal(line):
-                    self.record("lane", self.lanes, 6, data, 1)
+                    self.record("lane", self.lanes, 6, data)
+                continue
+            if self.target == UI and line.startswith("RWROOT:"):
+                if data := window_roles(line):
+                    self.record("root", self.roots, data[0] if data[1] else SEND_ROOT, data[1:])
                 continue
             if self.target == UI and line.startswith("RWROW:"):
                 if data := reveal_failure(line):
-                    self.record("reveal", self.reveals, data[0], data[1:], 9)
+                    self.record("reveal", self.reveals, data[0], data[1:])
                 continue
             if self.target == UI and line.startswith("RWLOOK:"):
                 if data := reveal_history(line):
-                    self.record("look", self.looks, data[0], data[1:], 9)
+                    self.record("look", self.looks, data[0], data[1:])
+                continue
+            if self.target == UI and line.startswith("RWPAGE:"):
+                if data := page_rival(line):
+                    self.record("page", self.pages, data[0], data[1:])
+                continue
+            if self.target == UI and line.startswith("RWDRAG:"):
+                if data := last_drag(line):
+                    self.record("drag", self.drags, data[0], data[1:])
                 continue
             if self.target == UI and line.startswith("RWTIME:"):
                 if re.fullmatch(r"RWTIME:[1-9](?::(?:0|[1-9][0-9]{0,6})){3}", line):
                     index, elapsed, reveal, capture = map(int, line[7:].split(":"))
                     if reveal + capture <= elapsed <= (BUILD_SECONDS + TEST_SECONDS) * 1000:
-                        self.record("time", self.timings, index, [elapsed, reveal, capture], 9)
+                        self.record("time", self.timings, index, [elapsed, reveal, capture])
                 continue
             if self.target == UI and re.fullmatch(rf"RWRECT:6:[12]:{COORDINATE}(?:,{COORDINATE}){{19}}", line):
                 step, values = line.split("RWRECT:6:")[1].split(":")
@@ -1601,7 +2478,8 @@ class MarkerStream:
                     self.records.append(stage)
             elif self.target == UI and re.fullmatch(r"RWUI:[1-4679]:[A-Za-z01?:-]+", line):
                 index = int(line.partition("RWUI:")[2][0])
-                if data := snapshot(line, index):
+                told = sum(row[0] == index for row in self.records)
+                if told < LAUNCH_SHARE and (data := snapshot(line, index)):
                     self.records.append([index, *data])
             if self.target != UI and len(self.records) >= 48:
                 break
@@ -1722,12 +2600,25 @@ HEADER = re.compile(
     r"(Assertion fail(?:ure|ed) in |Terminating app due to uncaught exception |uncaught exception |First throw call stack:)(.*)"
 )
 PREFIX = re.compile(LOG_PREFIX)
+# A failure as Xcode and XCTest write it: where it was recorded, or the tool that recorded it, and then what.
+FAILURE = re.compile(r"(?:(?:testmanagerd )?(?:/[^\s:]+:[0-9]{1,6}|<unknown>:0)|testmanagerd): error: (.*)")
 NUMERIC_PREFIX = re.compile(
     r"[ \t]*(?:(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T])?[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,9})?(?:[+-][0-9:]{4,5}|Z)?[ \t]+)?"
     r"(?:(?:RoomworkUITests-Runner|XCTRunner)\[[0-9]{1,12}(?::[0-9a-fA-F]{1,16})?\][ \t]+)?"
     r"(?:\[(?:UI|Default|General)\][ \t]+)?"
 )
+
+
+def runner_line(line):
+    # What a line of a UI run says after its prefix, or nothing if it names another source than the test runner. The app
+    # and the system share this output. Such a line must not stand for a marker, and not count as a second one either.
+    # A line without a prefix may be the runner's, Xcode's or anyone's. Nothing in it can tell them apart. A name in the message
+    # itself, such as "Roomwork[1:2]: ", is no prefix of this log, and no marker and no failure begins with one.
+    prefix = PREFIX.match(line)[0]
+    return line[len(prefix) :] if NUMERIC_PREFIX.fullmatch(prefix) else None
+
+
 FRAME = re.compile(r"([0-9]{1,3})\s+([\w.+?-]{1,80})\s+(?:0x[0-9a-fA-F]{1,16}|\?{3}|<redacted>)(?:\s+(.+))?", re.ASCII)
 
 
@@ -1898,12 +2789,25 @@ def case_index(label, target, expected, owner=None):
 
 
 def terminal_evidence(target, data, expected):
-    text = log_tail(data)[0].decode(errors="replace")
+    # The failures at the end of a run, in their order. The last 64 KiB are read, without the line that they cut at their start and
+    # with one that has not ended yet. The first 16 failures in them are told, 8192 characters of each. Other lines take the
+    # place of none, but enough output after a failure moves it out of those 64 KiB. A line says nothing of who wrote it, so
+    # an exact copy of one passes for it. None of this decides a result.
+    window = data[-(XCODE_TAIL_BYTES + 1) :]
+    if len(window) > XCODE_TAIL_BYTES:
+        # The byte before the 64 KiB only tells whether a line begins with them.
+        window = window.partition(b"\n")[2]
+    text = window.decode(errors="replace")
     evidence(target, "xcodebuild", text, incident=incident(text))
     ordinal = 0
-    for line in text.split("\n")[-512:]:
-        if ": error:" in line:
-            field = re.split(r"\s*:\s+", line.partition(": error:")[2].strip(), maxsplit=1)[0]
+    lines = text.split("\n")
+    if target == UI:
+        # What another source wrote takes no place among the failures told.
+        lines = [message for line in lines if (message := runner_line(line)) is not None]
+    for line in lines:
+        failure = FAILURE.match(line) if target == UI else re.search(r": error:(.*)", line)
+        if failure:
+            field = re.split(r"\s*:\s+", failure[1].strip(), maxsplit=1)[0]
         elif " : failed" in line:
             field = line.partition(" : failed")[0].strip()
         else:
@@ -2790,14 +3694,16 @@ def frame_selection(owners, get, plan_id, references=()):
             field = node.get("name")
             name = field.get("_value") if isinstance(field, dict) else None
             reference = node.get("payloadRef")
+            sort = node.get("uniformTypeIdentifier")
+            typed = typed_field(sort, "String")
             if (
                 not payload
                 or kind(node) != "ActionTestAttachment"
                 or not isinstance(name, str)
                 or not typed_field(field, "String")
-                or not typed_field(node.get("uniformTypeIdentifier"), "String")
                 or not typed_field(reference, "Reference")
                 or not typed_field(reference.get("id"), "String")
+                or (name in SCREENS and not typed)
             ):
                 issues.add("frame-attachments")
                 if isinstance(name, str) and name in SCREENS:
@@ -2805,9 +3711,10 @@ def frame_selection(owners, get, plan_id, references=()):
             elif name in SCREENS:
                 candidates.append((name, payload, owner if id(node) in scoped else None, node))
             else:
-                # A bad name does not hide a bad type. Neither one can prove that its payload is an unrelated one.
+                # A bad name does not hide a bad type, and a type that is not there does not hide a bad name. Neither one
+                # can prove that its payload is an unrelated one.
                 rule = unrelated_refusal(name)
-                sort = attachment_type(node["uniformTypeIdentifier"].get("_value"))
+                sort = attachment_type(sort.get("_value") if typed else None)
                 proven = owner if id(node) in scoped else None
                 if rule:
                     issues.add("frame-name")
