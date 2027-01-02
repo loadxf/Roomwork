@@ -225,6 +225,19 @@ private struct KeyboardArea {
         app.width > app.height && band.encloses(bounds) && bounds.width + 1e-8 >= app.width
     }
 
+    // J26 had blank things that begin above the keys and are as wide as the screen. Both typed frames and Send ended at a
+    // container that went on to the end of the screen, from 44 pt above the keys in landscape and 17 pt in portrait. Case 4
+    // ended at a scroll of 44 pt that held nothing and ended where the keys began. Nobody knows what such a place takes, so it
+    // counts as covered (`covering`). It is no higher than a key may be.
+    func overhangs(_ bounds: CGRect) -> Bool { rises(bounds) && bounds.maxY + 1e-8 >= app.maxY }
+
+    func caps(_ bounds: CGRect) -> Bool { rises(bounds) && abs(bounds.maxY - keys.minY) <= 1e-8 }
+
+    private func rises(_ bounds: CGRect) -> Bool {
+        app.encloses(bounds) && bounds.width + 1e-8 >= app.width && bounds.minY + 1e-8 < keys.minY
+            && bounds.minY + 1e-8 >= keys.minY - keys.height / 3
+    }
+
     // Where a node that says nothing may be: as given and, in landscapeLeft, as turned. If only one of the two fits the
     // app, the node was read in that space. If both do, or neither does, nothing says which one is right.
     func readings(_ frame: CGRect) -> [CGRect] {
@@ -407,6 +420,40 @@ private struct DragTrack {
         && !board.children.allSatisfy { $0.frame == .zero || area.keys.encloses($0.frame.aligned) }
 }
 
+// XCTest may give an element without a value either none or an empty string. Both say nothing.
+private func unvalued(_ value: Any?) -> Bool { value == nil || (value as? String)?.isEmpty == true }
+
+// Whether a node says nothing about itself apart from its label.
+@MainActor private func unnamed(_ node: XCUIElementSnapshot) -> Bool {
+    node.title.isEmpty && node.identifier.isEmpty && unvalued(node.placeholderValue) && unvalued(node.value)
+}
+
+// A bar that rests on the keys and says nothing, as in case 4 of J26. It is a container or a scroll with nothing but blank
+// containers in it, and at most one scroll in all.
+@MainActor private func isBar(_ node: XCUIElementSnapshot, in area: KeyboardArea) -> Bool {
+    guard let inner = descendants(node), area.readings(node.frame).allSatisfy(area.caps) else { return false }
+    let all = [node] + inner
+    return all.filter { $0.elementType == .scrollView }.count <= 1 && all.allSatisfy { part in
+        [.other, .scrollView].contains(part.elementType) && unnamed(part) && part.label.isEmpty && part.frame.finiteBounds
+            && (!part.frame.usable || area.readings(part.frame).allSatisfy { place in
+                area.readings(node.frame).allSatisfy { $0.encloses(place) }
+            })
+    }
+}
+
+// What an open keyboard covers: the keys, and above them what rests on them or reaches past them in any window without the
+// page. No blank layer shows that it lets a touch through, so the free part of the page ends at the highest of them.
+@MainActor private func covering(_ keys: CGRect, in roots: [XCUIElementSnapshot], app: CGRect, left: Bool) -> CGRect {
+    guard keys.usable else { return keys }
+    let area = KeyboardArea(app: app, keys: keys, left: left)
+    let others = roots.filter { root in
+        !holds(root) { $0.elementType == .scrollView && PageSearch.names.contains($0.identifier) }
+    }
+    let places = others.flatMap { descendants($0) ?? [] }.flatMap { area.readings($0.frame) }
+    let top = places.filter { area.overhangs($0) || area.caps($0) }.map(\.minY).min() ?? keys.minY
+    return CGRect(x: keys.minX, y: top, width: keys.width, height: keys.maxY - top)
+}
+
 // The time of one decision. No read begins after it, and the app's state and the device's orientation are reads as well. One
 // that has begun can end later, and nothing here can stop it. So the time is asked once more before anything is accepted or
 // dragged.
@@ -479,7 +526,7 @@ private struct PageSearch {
     }
 
     // Why a scroll beside the page cannot be the page and cannot take its drag.
-    private enum Role { case keyboard, editor, part }
+    private enum Role { case keyboard, bar, editor, part }
 
     private struct Scroll {
         let node: XCUIElementSnapshot
@@ -489,7 +536,7 @@ private struct PageSearch {
         let holder: XCUIElementSnapshot?
     }
 
-    private static let names: Set = ["page", "work-page", "pm-page", "task-intake-page"]
+    static let names: Set = ["page", "work-page", "pm-page", "task-intake-page"]
     private static let fields: [XCUIElement.ElementType] = [.textField, .secureTextField, .searchField, .textView]
     private static let passive: [XCUIElement.ElementType] = [.other, .staticText, .image]
     private let app: XCUIElementSnapshot
@@ -546,15 +593,15 @@ private struct PageSearch {
         }
         let page = scrolls[main]
         guard let window = page.window, windows[window].frame.aligned.matches(app.frame.aligned) else { return .failure(.noWindow) }
-        var edited = false
+        var once = Set<Role>()
         var extras = [(node: XCUIElementSnapshot, places: [CGRect])]()
         for index in scrolls.indices where index != main {
-            // One field is edited at a time, so it has one scroll at most.
-            guard !named.contains(index), let (role, places) = self.role(of: index, beside: main), role != .editor || !edited else {
+            // One field is edited at a time, so it has one scroll at most, and one bar rests on the keys.
+            guard !named.contains(index), let (role, places) = self.role(of: index, beside: main),
+                  ![.editor, .bar].contains(role) || once.insert(role).inserted else {
                 rival = index
                 return .failure(.manyPages)
             }
-            edited = edited || role == .editor
             extras.append((scrolls[index].node, places))
         }
         guard name == nil || page.node.identifier == name else { return .failure(.noPage) }
@@ -564,11 +611,11 @@ private struct PageSearch {
 
     // What a scroll is that leaves the page the only one that a drag above the keyboard can move, or nil. With one docked
     // keyboard it may be a part of that keyboard, which has one space for all of its keys, or lie under it in the same
-    // window. In the page's own window it may be the text of a field of the page that is being edited, or a part of the
-    // page that shows and does nothing. That part may still lie below the fold. Every other scroll is a rival, also one
-    // that seems to be nowhere on the screen. With the role come the places that a drag has to avoid, in the app's space.
-    // The keyboard proves one space for all that it holds, and the page for what lies in it, so each of those has one place.
-    // What lies under the keyboard in its window may have two.
+    // window, or be the blank bar that rests on the keys in a window without the page. In the page's own window it may be
+    // the text of a field of the page that is being edited, or a part of the page that shows and does nothing. That part may
+    // still lie below the fold. Every other scroll is a rival, also one that seems to be nowhere on the screen. With the role
+    // come the places that a drag has to avoid, in the app's space. The keyboard proves one space for all that it holds, and
+    // the page for what lies in it, so each of those has one place. What lies under the keyboard in its window may have two.
     @MainActor private func role(of index: Int, beside main: Int) -> (Role, [CGRect])? {
         let (scroll, page, screen) = (scrolls[index], scrolls[main], app.frame.aligned)
         guard let inner = descendants(scroll.node), ([scroll.node] + inner).allSatisfy({ $0.frame.finiteBounds }),
@@ -589,6 +636,8 @@ private struct PageSearch {
             if inKeys || window == boards[0].window, hides(scroll.node), inner.allSatisfy({ !$0.frame.usable || hides($0) }) {
                 return (.keyboard, places(scroll.node))
             }
+            // J26 gave this scroll's window as the third of three, and not which of them had the keyboard.
+            if window != page.window, scroll.holder == nil, isBar(scroll.node, in: area) { return (.bar, places(scroll.node)) }
         }
         guard window == page.window else { return nil }
         let (own, around) = (scroll.node.frame.aligned, page.node.frame.aligned)
@@ -852,6 +901,10 @@ final class PairingTests: XCTestCase {
             let frame = app.frame
             return (wide ? frame.width > frame.height : frame.height > frame.width) ? [frame] : nil
         }, "Expected foreground fixture orientation and traits")
+        // Case 1 of J26 spent the ten seconds of its first decision on one look, and later looks at other pages took about
+        // 0.6 s. So the first tree and the first hit on a new screen are asked for here, where no decision waits for them.
+        // Nothing uses these answers.
+        if let expected { _ = (try? app.snapshot(), traits(app, expected).isHittable) }
     }
 
     // An element can leave between two reads. A property read then records an XCTest failure, which nothing can take
@@ -1132,8 +1185,10 @@ final class PairingTests: XCTestCase {
                 })
                 return .windowIdentity
             }
+            let screen = host.frame.aligned
+            let cover = covering(board.frame.keyboard(in: screen, left: left), in: tree.children, app: screen, left: left)
             let sample = Layout(app: host.frame, page: pages[0].frame, field: target, keys: board.frame,
-                                tab: tab.frame, nav: nav.frame, left: left)
+                                tab: tab.frame, nav: nav.frame, left: left, cover: cover)
             if target.finiteBounds && target.width > 0 && sample.containerMeasured { diagnostic = sample }
             guard target.finiteBounds, target.width > 0 else { return .invalid }
             guard initial.keys.matches(sample.keys) else { return .keyboard }
@@ -1233,12 +1288,12 @@ final class PairingTests: XCTestCase {
 
     // The window beside the page and the keyboard. It may hold containers that say nothing, and the globe and dictation
     // buttons in their places. Each button has a whole pixel, as in `keyboardOnly`, because one that nobody can see is no dock.
-    // Every node has to lie in its parent, and every container has to fill the app or lie under the keyboard. One without any
-    // area draws nothing and takes no touch, so it may be anywhere if it holds nothing. The window
-    // starts in the app's space. A node that has a place only in the panel's space begins that one, and all that it holds
-    // stays there. The buttons share one space. A window that holds nothing at all gives no sign of what it is for. None of
-    // this shows that it is transparent. A drag also needs a live hit through it, and a frame the target's hit and the mark's
-    // pixels.
+    // Every node has to lie in its parent, and every container has to fill the app, lie under the keyboard, overhang it or
+    // lie in one that does. One without any area draws nothing and takes no touch, so it may be anywhere if it holds nothing.
+    // The window starts in the app's space. A node that has a place only in the panel's space begins that one, and all that
+    // it holds stays there. The buttons share one space. A window that holds nothing at all gives no sign of what it is for.
+    // None of this shows that it is transparent. A drag also needs a live hit through it, and a frame the target's hit and
+    // the mark's pixels. What overhangs the keys is not asked to be transparent, because `covering` counts it with them.
     @MainActor private func layerOnly(_ window: XCUIElementSnapshot, in area: KeyboardArea, dock: inout Dock,
                                       refused: inout CGRect) -> Bool {
         var (tally, budget, fault) = (dock, 32, window.frame)
@@ -1249,7 +1304,9 @@ final class PairingTests: XCTestCase {
             budget -= 1
             let button = node.elementType == .button
             @MainActor func placed(_ bounds: CGRect) -> Bool {
-                button ? area.allowsDock(bounds) : bounds.matches(area.app) || depth > 0 && area.band.encloses(bounds)
+                if button { return area.allowsDock(bounds) }
+                let covered = area.band.encloses(bounds) || area.overhangs(bounds) || !parent.matches(area.app) && parent.encloses(bounds)
+                return bounds.matches(area.app) || depth > 0 && covered
             }
             let (raw, moved) = (node.frame.aligned, node.frame.turnedLeft(in: area.app))
             let turned = given || area.left && !placed(raw) && placed(moved)
@@ -1412,7 +1469,9 @@ final class PairingTests: XCTestCase {
                 let overlays: [XCUIElement.ElementType] = [.alert, .sheet, .popover, .menu, .webView]
                 guard !now.contains(where: { overlays.contains($0.elementType) }) else { return .failure(.unsafeState) }
                 // The last tree comes after the live reads of the keyboard. One that opened or rose since then may cover the lane.
-                let boards = now.filter { $0.elementType == .keyboard }.map { $0.frame.keyboard(in: window, left: left) }
+                let boards = now.filter { $0.elementType == .keyboard }.map {
+                    covering($0.frame.keyboard(in: window, left: left), in: screen.children, app: window, left: left)
+                }
                 guard boards.count <= (keys == nil ? 0 : 1),
                       boards.allSatisfy({ board in board.usable && keys.map { board.minY + 1e-8 >= $0.minY } == true })
                 else { return .failure(.keyboard) }
@@ -1674,7 +1733,9 @@ final class PairingTests: XCTestCase {
                     trace.waited = began.duration(to: ContinuousClock.now)
                     return fail(.readDeadline)
                 }
-                _ = element.waitForExistence(timeout: min(1, time))
+                // XCTest's own wait first looks after about a second, also for a row that is there. J26 began both of its
+                // failed looks that late.
+                _ = until(timeout: min(1, time), deadline: deadline) { clock.read({ element.exists }) == true }
             }
             var poll = RevealPoll(limit: .seconds(patience))
             let started = ContinuousClock.now
@@ -1753,11 +1814,11 @@ final class PairingTests: XCTestCase {
                     cover = nil
                     if let board = boards.first?.frame.keyboard(in: window, left: left) {
                         // It may have closed since the count. The two frames may also differ, and an ordinary row
-                        // only has to clear the higher edge.
+                        // only has to clear the higher edge, and what the tree shows over that.
                         guard let later = clock.read({ self.seen(app.keyboards.element, as: .keyboard) })?.keyboard(in: window, left: left)
                         else { return restart(.boardUnread) }
                         guard later.usable, board.usable else { return restart(.boardShape) }
-                        let top = min(later.minY, board.minY)
+                        let top = min(later.minY, covering(board, in: tree.children, app: window, left: left).minY)
                         cover = CGRect(x: later.minX, y: top, width: later.width, height: later.maxY - top)
                     }
                     visible = frame.visible(in: window, nav: headers.first?.frame.aligned,
@@ -1778,8 +1839,10 @@ final class PairingTests: XCTestCase {
                         if let row, let end = found.refusal(of: row.tree, others: row.others) { return restart(end) }
                     }
                     target = row?.tree.frame.aligned
-                    // With a second match this read would end the case without a code. The next tree shows both.
-                    if target != nil {
+                    // With a second match this read would end the case without a code. The next tree shows both. Only a row
+                    // that is all in view is asked, because `RevealStep.next` uses no other answer. In case 1 of J26 this
+                    // question took more than 0.9 s for a row under the tab bar, and the time was over.
+                    if let target, visible.encloses(target) {
                         guard let answer = clock.read({ element.firstMatch.isHittable }) else { return restart(.rowUnread) }
                         hits = answer
                     } else { hits = false }
@@ -2077,9 +2140,6 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(reset.exists)
     }
 
-    // XCTest may give an element without a value either none or an empty string. Both say nothing.
-    private func unvalued(_ value: Any?) -> Bool { value == nil || (value as? String)?.isEmpty == true }
-
     // The types and names a keyboard subtree may contain. `docked` says a control outside the keyboard lies in its
     // strip at a plausible size. A drag publishes nothing, so it leaves `named` off and this function skips the names. Two
     // other rules still read a label then: `isPoint`, and the roles in `Dock`.
@@ -2209,11 +2269,6 @@ final class PairingTests: XCTestCase {
             && (turned ? node.frame.turnedLeft(in: area.app) : node.frame.aligned).matches(area.keys)
     }
 
-    // Whether a node says nothing about itself apart from its label.
-    @MainActor private func unnamed(_ node: XCUIElementSnapshot) -> Bool {
-        node.title.isEmpty && node.identifier.isEmpty && unvalued(node.placeholderValue) && unvalued(node.value)
-    }
-
     // A key without any size, at a place on the keyboard. It cannot be seen, so its name need not be a known one. J25 gave
     // digit 9 to all six unlisted keys of both frames, which is a label of 2 to 32 ASCII characters. A letter has its size.
     @MainActor private func isPoint(_ node: XCUIElementSnapshot, in area: KeyboardArea, turned: Bool) -> Bool {
@@ -2239,6 +2294,9 @@ final class PairingTests: XCTestCase {
     // least 10 pt wide and high, which a key of a phone is several times over. A key or a button that has an area but not a
     // whole pixel is refused for its size, as it was read.
     // `dock` counts the globe and dictation over every window that is walked with it.
+    // Case 4 of J26 had one blank bar that rested on the keys. Its window was the third of three, as the keyboard's was in the
+    // typed frames. So the keyboard's own window may have one, beside the keyboard or what holds it. No typed frame has come
+    // that far yet.
     @MainActor private func keyboardOnly(_ tree: XCUIElementSnapshot, in area: KeyboardArea, expectedKeys: Int? = nil,
                                          host: TypedHost? = nil, named: Bool = true, whole: Bool = true,
                                          dock: inout Dock, refused: inout CGRect) -> Bool {
@@ -2252,6 +2310,7 @@ final class PairingTests: XCTestCase {
         var turnedDocks = 0
         var base = 0
         var plane = (used: false, closed: false)
+        var barred = false
         var parts = Set<TypedHost.Part>()
         var budget = host == nil ? 256 : 2048
         let deepest = host == nil ? 24 : 64
@@ -2267,7 +2326,7 @@ final class PairingTests: XCTestCase {
             return false
         }
         @MainActor func visit(_ node: XCUIElementSnapshot, within parent: CGRect, inside: Bool, turned given: Bool,
-                              depth: Int, onPlane: Bool = false) -> Bool {
+                              depth: Int, onPlane: Bool = false, leads: Bool = false) -> Bool {
             fault = node.frame
             var turned = given
             @MainActor func refused(_ reason: WalkFailure) -> Bool { refuse(reason, node, depth: depth, turned: turned) }
@@ -2280,6 +2339,10 @@ final class PairingTests: XCTestCase {
                 guard let stray = host.stray(part, node, app: area.app) else { return true }
                 fault = stray
                 return refused(.content)
+            }
+            if leads && !barred && isBar(node, in: area) && area.readings(node.frame).allSatisfy(parent.encloses) {
+                barred = true
+                return true
             }
             if raw && !turned && !inside && !area.explains(node.frame.aligned) {
                 turned = area.explains(node.frame.turnedLeft(in: area.app))
@@ -2337,8 +2400,9 @@ final class PairingTests: XCTestCase {
                 return children.allSatisfy { visit($0, within: bounds, inside: true, turned: turns, depth: depth + 1) }
             default:
                 let before = (found, controls, parts.count)
+                let leads = host == nil && tree.elementType == .window && !inside && holds(node) { $0.elementType == .keyboard }
                 guard children.allSatisfy({
-                    visit($0, within: bounds, inside: inside, turned: turned, depth: depth + 1, onPlane: opens)
+                    visit($0, within: bounds, inside: inside, turned: turned, depth: depth + 1, onPlane: opens, leads: leads)
                 }) else { return false }
                 fault = node.frame
                 if parts.count > before.2 { return true }
@@ -2745,7 +2809,12 @@ final class PairingTests: XCTestCase {
                 found = true
             }
             guard found else { return .markedWindow }
-            return keyCount == expectedKeys ? nil : .keyboardCount
+            guard keyCount == expectedKeys else { return .keyboardCount }
+            // What overhangs the keys covers the target as they do.
+            if let keys, let keySnapshot, target.maxY > covering(keys, in: trees, app: frame, left: wide).minY + 1e-8 {
+                return keyFailure(.keyOverlap, keys, keySnapshot, target)
+            }
+            return nil
         }
 
         // The reads in `owned` follow one another, so a surface can come and go between them. One tree of the whole app
@@ -2915,14 +2984,18 @@ final class PairingTests: XCTestCase {
 
     private struct Layout {
         let app, page, field, keys, tab, nav: CGRect
+        // The keys and what overhangs them. Without a tree that is the keys alone.
+        let cover: CGRect
 
         // Live reads and snapshots both end up here, so both are put on the same grid.
-        init(app: CGRect, page: CGRect, field: CGRect, keys: CGRect, tab: CGRect, nav: CGRect, left: Bool = false) {
+        init(app: CGRect, page: CGRect, field: CGRect, keys: CGRect, tab: CGRect, nav: CGRect, left: Bool = false,
+             cover: CGRect? = nil) {
             (self.app, self.page, self.field) = (app.aligned, page.aligned, field.aligned)
             (self.keys, self.tab, self.nav) = (keys.keyboard(in: app.aligned, left: left), tab.aligned, nav.aligned)
+            self.cover = cover ?? self.keys
         }
 
-        var viewport: CGRect { page.visible(in: app, nav: nav, tab: tab, keys: keys) }
+        var viewport: CGRect { page.visible(in: app, nav: nav, tab: tab, keys: cover) }
 
         var containerMeasured: Bool { [app, page, keys, tab, nav].allSatisfy(\.usable) }
         var measurable: Bool { containerMeasured && field.usable }
@@ -2931,7 +3004,7 @@ final class PairingTests: XCTestCase {
         func matches(_ other: Layout) -> Bool {
             app.matches(other.app) && page.matches(other.page)
                 && (field.usable ? field.matches(other.field) : field.sameBounds(other.field))
-                && keys.matches(other.keys) && tab.matches(other.tab) && nav.matches(other.nav)
+                && keys.matches(other.keys) && cover.matches(other.cover) && tab.matches(other.tab) && nav.matches(other.nav)
         }
 
         var containerConsistent: Bool {

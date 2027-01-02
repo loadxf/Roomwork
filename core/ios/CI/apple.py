@@ -50,15 +50,15 @@ TARGETS = (HOSTED, UI)
 capture_end = None
 
 # Bind this slot to the reviewed recipe and the reviewed product and test inputs.
-PARENT = "b36a5e37261b2d14ab0ff4c5710e6fb2094e3dcd"
-PARENT_MANIFEST = "50b23bd74fb50f50f23d7a4a0f23af6359c8b896c3b76c5e7810fd8088911af0"
+PARENT = "b6c7bfc3a4e3c657ce2beda58b0834e26f2044b9"
+PARENT_MANIFEST = "b9ec150f4fbf8f46fc74b261fc0a7b7f925c2e3c49bf6a87a8d1488a940a4838"
 INPUT_NAMES_SHA256 = "c3c284b593787f2b0147954543278ee8a7920989db84826c2befff15469086b5"
 PRIOR_RECIPES = {
-    ".github/workflows/roomwork-ios.yml": "748b236888db394c582c783e2e19a860fda9fbe6718bc33bed561b032cfb3ff7",
-    "core/ios/CI/apple.py": "f1309057467684353598f7588a27e8db7343915879ab31e2dbf6c177ba5d0f13",
-    "core/ios/RoomworkUITests/PairingTests.swift": "ec84df89437bcc649fc25706019b6a4c5645250b3c9bdedd81fdb6dd0517a00f",
+    ".github/workflows/roomwork-ios.yml": "fb63e4e2ab75d5f407ab7a6d5a3e60ede5e15efbb9c043cda3fab73a5005095a",
+    "core/ios/CI/apple.py": "4bc23ffb1fbae432ad2f8727e2a1ad52bdfbe1e8f35e46222d5a0d0862ffd02e",
+    "core/ios/RoomworkUITests/PairingTests.swift": "4521f3fa925acc7ab68f7d8207f3d48a7f1a7f78aaf54aa02b295e5996a95a61",
 }
-SLOT_SHA256 = "53d5fab154b02bf5e3a2ca78e1712c22eb662f7767f9d090fd4920bf4550729d"
+SLOT_SHA256 = "a852aef249875df3ccdeabb514e296f3cea1d0effb4932f4dbe709860976e5a8"
 
 
 TEXT_SIGNALS = {
@@ -689,7 +689,7 @@ def reviewed_slot():
         "GITHUB_REPOSITORY_ID": "1516185299",
         "GITHUB_REF": "refs/heads/ios/core-test",
         "GITHUB_EVENT_NAME": "push",
-        "GITHUB_RUN_NUMBER": "26",
+        "GITHUB_RUN_NUMBER": "27",
         "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "macOS",
         "RUNNER_ARCH": "ARM64",
@@ -715,6 +715,7 @@ def reviewed_slot():
         and sha
         not in (
             PARENT,
+            "b36a5e37261b2d14ab0ff4c5710e6fb2094e3dcd",
             "57dc6845ed3372a961973bf291a1b024f1d4ab37",
             "92df2b4e2a50ab4144f7c02606c28e7ecaaf1a5f",
             "a8558eaf95b4b4e8912598e00c3a9f7ae42d429a",
@@ -3627,6 +3628,18 @@ def unrelated_refusal(name):
     return next((rule for rule in ("token", "compact", "near") if rule in found), None)
 
 
+def system_text(name, sort):
+    # J26's failed case 4 had one text whose name broke the punctuation rule. The harness attaches nothing but its PNG frames, so a text
+    # that lies in a case is XCTest's own. The name may hold printable marks, but no path, and has to keep every other rule without them.
+    plain = re.sub(r"[^A-Za-z0-9 ._()-]", "-", name)
+    return (
+        sort == "text"
+        and unrelated_refusal(name) == "punctuation"
+        and not re.search(r"[/\\]", name)
+        and unrelated_refusal(plain) is None
+    )
+
+
 TYPE_WORDS = {
     "image": {"public.image", "public.png", "public.jpeg", "public.heic", "public.heif", "public.tiff"},
     "text": {"public.text", "public.plain-text", "public.utf8-plain-text", "public.json", "public.log", "public.xml"},
@@ -3716,13 +3729,15 @@ def frame_selection(owners, get, plan_id, references=()):
                 rule = unrelated_refusal(name)
                 sort = attachment_type(sort.get("_value") if typed else None)
                 proven = owner if id(node) in scoped else None
-                if rule:
+                spared = bool(proven) and system_text(name, sort)
+                if rule and not spared:
                     issues.add("frame-name")
                 if sort == "malformed":
                     issues.add("frame-attachments")
+                # The report counts a spared one too.
                 if rule or sort == "malformed":
                     rejected[rule or "none", sort, methods.index(proven) + 1 if proven in methods else 0] += 1
-                elif proven:
+                if spared or proven and not rule and sort != "malformed":
                     unrelated[payload] += 1
     # The store may keep equal system attachments once. That is harmless only when every claim to the payload is a
     # proven unrelated attachment. One named, malformed or unscoped claim, or any other use of the id, is a conflict.
